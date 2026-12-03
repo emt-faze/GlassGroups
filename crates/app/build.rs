@@ -1,0 +1,236 @@
+// Modified for the GlassGroups 0.1 distribution, December 2026.
+// Embeds the application icon and a VERSIONINFO resource into the executable.
+//
+// No build-time crate dependencies: a small `.rc` is written to `OUT_DIR`, compiled with the
+// Windows SDK's `rc.exe` (MSVC) or MinGW's `windres` (GNU) and handed to the linker. If
+// `rc.exe` cannot be found the MSVC build still
+// succeeds, without an icon (a `cargo:warning` says so). `PECOFENCE_RC` overrides the path.
+//
+// `crates/watchdog/build.rs` includes this file so both executables carry the same icon.
+
+use std::env;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn main() {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    // Shared icon; the path is the same relative to either crate directory.
+    let ico = manifest_dir
+        .join("..")
+        .join("app")
+        .join("assets")
+        .join("pecofence.ico");
+    let ico = ico.canonicalize().unwrap_or(ico);
+
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../app/build.rs");
+    println!("cargo:rerun-if-changed={}", ico.display());
+    println!("cargo:rerun-if-env-changed=PECOFENCE_RC");
+
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    match env::var("CARGO_CFG_TARGET_ENV").as_deref() {
+        Ok("gnu") => return embed_gnu_resources(&out_dir, &ico),
+        Ok("msvc") => {}
+        _ => return,
+    }
+    link_options(&out_dir);
+    let Some(rc) = find_rc() else {
+        println!("cargo:warning=rc.exe not found (Windows SDK); building without an embedded icon");
+        return;
+    };
+
+    let rc_path = out_dir.join("pecofence.rc");
+    std::fs::write(&rc_path, rc_source(&ico)).expect("write .rc");
+    let res_path = out_dir.join("pecofence.res");
+    // /nologo, /fo output; no /i needed because the script includes no headers.
+    let status = Command::new(&rc)
+        .arg("/nologo")
+        .arg("/fo")
+        .arg(&res_path)
+        .arg(&rc_path)
+        .status();
+    match status {
+        Ok(s) if s.success() => {
+            println!("cargo:rustc-link-arg-bins={}", res_path.display());
+        }
+        Ok(s) => println!(
+            "cargo:warning={} failed ({s}); building without an embedded icon",
+            rc.display()
+        ),
+        Err(e) => println!(
+            "cargo:warning=could not run {}: {e}; building without an embedded icon",
+            rc.display()
+        ),
+    }
+}
+
+fn embed_gnu_resources(out_dir: &Path, ico: &Path) {
+    println!("cargo:rerun-if-env-changed=WINDRES");
+    // Relative input names also work in checkouts whose paths use a different code page.
+    std::fs::copy(ico, out_dir.join("pecofence.ico")).expect("copy icon for windres");
+    let mut source = rc_source(Path::new("pecofence.ico"));
+    if env::var("CARGO_PKG_NAME").as_deref() == Ok("pecofence") {
+        std::fs::write(out_dir.join("pecofence.manifest"), APP_MANIFEST).expect("write manifest");
+        source.push_str("1 24 \"pecofence.manifest\"\n");
+    }
+    std::fs::write(out_dir.join("pecofence.rc"), source).expect("write .rc");
+    let windres = env::var_os("WINDRES").unwrap_or_else(|| "windres".into());
+    let result = Command::new(windres)
+        .current_dir(out_dir)
+        .args([
+            "--codepage=65001",
+            "-i",
+            "pecofence.rc",
+            "-O",
+            "coff",
+            "-o",
+            "pecofence-res.o",
+        ])
+        .status()
+        .expect("run MinGW windres (or set WINDRES to its path)");
+    assert!(result.success(), "windres failed: {result}");
+    println!(
+        "cargo:rustc-link-arg-bins={}",
+        out_dir.join("pecofence-res.o").display()
+    );
+}
+
+/// Memory: DLLs a process needs only now and then are delay-loaded (WinHTTP for the update
+/// check; user32 and shell32 in the watchdog, which needs them once the app has exited), and
+/// the app runs on the segment heap, which packaged (Store) apps get by default. The manifest
+/// also asks for Common Controls 6, as Explorer does: themed infotips (dark ones in dark mode)
+/// and message box buttons. DPI awareness and OS compatibility are unchanged.
+fn link_options(out_dir: &Path) {
+    let package = env::var("CARGO_PKG_NAME").unwrap_or_default();
+    let delayed: &[&str] = match package.as_str() {
+        // pdh.dll: the counters of pf.sys.gpu, loaded with the first plugin that asks on a PC
+        // with a graphics card.
+        "pecofence" => &["winhttp.dll", "pdh.dll"],
+        "pecofence-watchdog" => &["user32.dll", "shell32.dll"],
+        _ => &[],
+    };
+    for dll in delayed {
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}");
+    }
+    if !delayed.is_empty() {
+        println!("cargo:rustc-link-arg-bins=delayimp.lib");
+    }
+    if package == "pecofence" {
+        let manifest = out_dir.join("pecofence.manifest");
+        std::fs::write(&manifest, APP_MANIFEST).expect("write manifest");
+        println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
+        println!(
+            "cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}",
+            manifest.display()
+        );
+    }
+}
+
+const APP_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+    </dependentAssembly>
+  </dependency>
+  <asmv3:application>
+    <asmv3:windowsSettings xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">
+      <heapType>SegmentHeap</heapType>
+    </asmv3:windowsSettings>
+  </asmv3:application>
+</assembly>
+"#;
+
+/// The resource script: icon 1 plus a VERSIONINFO block derived from the Cargo manifest.
+fn rc_source(ico: &Path) -> String {
+    let ver = |k: &str| env::var(format!("CARGO_PKG_VERSION_{k}")).unwrap_or_else(|_| "0".into());
+    let (major, minor, patch) = (ver("MAJOR"), ver("MINOR"), ver("PATCH"));
+    let version = env::var("CARGO_PKG_VERSION").unwrap_or_default();
+    let name = env::var("CARGO_PKG_NAME").unwrap_or_default();
+    let description = env::var("CARGO_PKG_DESCRIPTION").unwrap_or_default();
+    // Windows shows the file description as the program's name: the source line of its
+    // notifications, Task Manager's process list, Settings > Apps > Startup. The app is
+    // "PecoFence" there; the watchdog keeps its sentence, which tells the two processes apart.
+    let description = if name == "pecofence" {
+        "PecoFence".to_string()
+    } else if description.is_empty() {
+        name.clone()
+    } else {
+        description
+    };
+    // rc string literals: backslashes must be doubled.
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\"\"");
+    let ico = esc(ico.display().to_string().trim_start_matches(r"\\?\"));
+    format!(
+        r#"1 ICON "{ico}"
+
+1 VERSIONINFO
+FILEVERSION {major},{minor},{patch},0
+PRODUCTVERSION {major},{minor},{patch},0
+FILEOS 0x40004L
+FILETYPE 0x1L
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "CompanyName", "Dayuan Jiang"
+      VALUE "FileDescription", "{description}"
+      VALUE "FileVersion", "{version}"
+      VALUE "InternalName", "{name}"
+      VALUE "LegalCopyright", "Copyright (c) Dayuan Jiang. Licensed under the Apache License 2.0."
+      VALUE "OriginalFilename", "{name}.exe"
+      VALUE "ProductName", "PecoFence"
+      VALUE "ProductVersion", "{version}"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
+"#,
+        description = esc(&description),
+        name = esc(&name),
+        version = esc(&version),
+    )
+}
+
+/// `PECOFENCE_RC`, else the newest `rc.exe` under the Windows 10/11 SDK, else `rc.exe` on PATH.
+fn find_rc() -> Option<PathBuf> {
+    if let Some(p) = env::var("PECOFENCE_RC").ok().filter(|p| !p.is_empty()) {
+        let p = PathBuf::from(p);
+        return p.is_file().then_some(p);
+    }
+    let kits = env::var("ProgramFiles(x86)")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(r"C:\Program Files (x86)"))
+        .join(r"Windows Kits\10\bin");
+    let mut best: Option<(Vec<u32>, PathBuf)> = None;
+    if let Ok(entries) = std::fs::read_dir(&kits) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if !name.starts_with("10.") {
+                continue;
+            }
+            let key: Vec<u32> = name.split('.').map(|p| p.parse().unwrap_or(0)).collect();
+            let candidate = entry.path().join("x64").join("rc.exe");
+            if candidate.is_file() && best.as_ref().is_none_or(|(k, _)| key > *k) {
+                best = Some((key, candidate));
+            }
+        }
+    }
+    if let Some((_, path)) = best {
+        return Some(path);
+    }
+    // Fall back to PATH (e.g. inside a Developer Command Prompt).
+    Command::new("rc.exe")
+        .arg("/?")
+        .output()
+        .is_ok()
+        .then(|| PathBuf::from("rc.exe"))
+}

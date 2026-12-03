@@ -1,0 +1,238 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <!-- Shared optical drop shadow (transparent corners, zero edge clipping) -->
+    <radialGradient id="tile-shadow" cx="0.50" cy="0.50" r="0.50">
+      <stop offset="0%" stop-color="#041026" stop-opacity="0.30"/>
+      <stop offset="60%" stop-color="#041026" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#041026" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="motif-shadow" cx="0.50" cy="0.50" r="0.50">
+      <stop offset="0%" stop-color="#05142E" stop-opacity="0.24"/>
+      <stop offset="65%" stop-color="#05142E" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#05142E" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Shared app-tile glass specular & rim lighting -->
+    <linearGradient id="tile-sheen" x1="0.06" y1="0.02" x2="0.70" y2="0.68">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.40"/>
+      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.11"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="tile-rim-light" x1="0.0" y1="0.0" x2="1.0" y2="1.0">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.88"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#0B1E42" stop-opacity="0.14"/>
+    </linearGradient>
+    <linearGradient id="tile-rim-dark" x1="0.0" y1="0.0" x2="1.0" y2="1.0">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.72"/>
+      <stop offset="52%" stop-color="#FFFFFF" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#030D24" stop-opacity="0.22"/>
+    </linearGradient>
+
+    <!-- Pearl outer app tile -->
+    <linearGradient id="tile-pearl" x1="0.10" y1="0.04" x2="0.90" y2="0.96">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="58%" stop-color="#F5F8FD"/>
+      <stop offset="100%" stop-color="#E4ECF7"/>
+    </linearGradient>
+
+    <!-- Folder motif on pearl tile -->
+    <linearGradient id="folder-back" x1="0.12" y1="0.0" x2="0.88" y2="1.0">
+      <stop offset="0%" stop-color="#35A2FF"/>
+      <stop offset="100%" stop-color="#0D50BE"/>
+    </linearGradient>
+    <linearGradient id="folder-front" x1="0.10" y1="0.0" x2="0.90" y2="1.0">
+      <stop offset="0%" stop-color="#70E7FF"/>
+      <stop offset="50%" stop-color="#209AF6"/>
+      <stop offset="100%" stop-color="#0B5CD6"/>
+    </linearGradient>
+    <linearGradient id="folder-lip" x1="0.0" y1="0.0" x2="1.0" y2="0.0">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.90"/>
+      <stop offset="100%" stop-color="#BCEFFF" stop-opacity="0.30"/>
+    </linearGradient>
+
+    <!-- Document app tile & page -->
+    <linearGradient id="tile-cobalt" x1="0.08" y1="0.04" x2="0.92" y2="0.96">
+      <stop offset="0%" stop-color="#589DF9"/>
+      <stop offset="52%" stop-color="#2E67D4"/>
+      <stop offset="100%" stop-color="#19429B"/>
+    </linearGradient>
+    <linearGradient id="doc-sheet" x1="0.10" y1="0.0" x2="0.90" y2="1.0">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="65%" stop-color="#F9F7F1"/>
+      <stop offset="100%" stop-color="#EAE5D8"/>
+    </linearGradient>
+    <linearGradient id="doc-curl" x1="0.0" y1="1.0" x2="1.0" y2="0.0">
+      <stop offset="0%" stop-color="#F5F2EA"/>
+      <stop offset="100%" stop-color="#D4CEC0"/>
+    </linearGradient>
+    <linearGradient id="doc-line-blue" x1="0.0" y1="0.0" x2="1.0" y2="0.0">
+      <stop offset="0%" stop-color="#2E6BBF"/>
+      <stop offset="100%" stop-color="#4A84CF"/>
+    </linearGradient>
+
+    <!-- Photo landscape motif on pearl tile -->
+    <linearGradient id="photo-sky" x1="0.10" y1="0.0" x2="0.80" y2="1.0">
+      <stop offset="0%" stop-color="#38B6FF"/>
+      <stop offset="65%" stop-color="#8FE3FF"/>
+      <stop offset="100%" stop-color="#D7F7FF"/>
+    </linearGradient>
+    <linearGradient id="photo-sun" x1="0.15" y1="0.15" x2="0.85" y2="0.85">
+      <stop offset="0%" stop-color="#FFF5A8"/>
+      <stop offset="100%" stop-color="#FFB82E"/>
+    </linearGradient>
+    <linearGradient id="photo-peak-back" x1="0.20" y1="0.0" x2="0.80" y2="1.0">
+      <stop offset="0%" stop-color="#2ED8AE"/>
+      <stop offset="100%" stop-color="#0E947D"/>
+    </linearGradient>
+    <linearGradient id="photo-peak-front" x1="0.20" y1="0.0" x2="0.80" y2="1.0">
+      <stop offset="0%" stop-color="#14AD8C"/>
+      <stop offset="100%" stop-color="#076B61"/>
+    </linearGradient>
+
+    <!-- Audio app tile -->
+    <linearGradient id="tile-audio" x1="0.08" y1="0.04" x2="0.92" y2="0.96">
+      <stop offset="0%" stop-color="#FF82A3"/>
+      <stop offset="50%" stop-color="#EE386B"/>
+      <stop offset="100%" stop-color="#AA0E44"/>
+    </linearGradient>
+
+    <!-- Video / film app tile -->
+    <linearGradient id="tile-video" x1="0.08" y1="0.04" x2="0.92" y2="0.96">
+      <stop offset="0%" stop-color="#A588FF"/>
+      <stop offset="50%" stop-color="#6942F0"/>
+      <stop offset="100%" stop-color="#3B1CAD"/>
+    </linearGradient>
+
+    <!-- Archive app tile -->
+    <linearGradient id="tile-archive" x1="0.08" y1="0.04" x2="0.92" y2="0.96">
+      <stop offset="0%" stop-color="#FFD266"/>
+      <stop offset="50%" stop-color="#EE930B"/>
+      <stop offset="100%" stop-color="#A84804"/>
+    </linearGradient>
+
+    <!-- Group app tile & miniature mosaic panes -->
+    <linearGradient id="tile-group" x1="0.08" y1="0.04" x2="0.92" y2="0.96">
+      <stop offset="0%" stop-color="#3A8BFF"/>
+      <stop offset="48%" stop-color="#1D4EC6"/>
+      <stop offset="100%" stop-color="#0D2261"/>
+    </linearGradient>
+    <linearGradient id="mosaic-tl" x1="0.0" y1="0.0" x2="1.0" y2="1.0">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.98"/>
+      <stop offset="100%" stop-color="#C8F2FF" stop-opacity="0.88"/>
+    </linearGradient>
+    <linearGradient id="mosaic-tr" x1="0.0" y1="0.0" x2="1.0" y2="1.0">
+      <stop offset="0%" stop-color="#9BEFFF" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.82"/>
+    </linearGradient>
+    <linearGradient id="mosaic-bl" x1="0.0" y1="0.0" x2="1.0" y2="1.0">
+      <stop offset="0%" stop-color="#D4E5FF" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#76A6FF" stop-opacity="0.82"/>
+    </linearGradient>
+    <linearGradient id="mosaic-br" x1="0.0" y1="0.0" x2="1.0" y2="1.0">
+      <stop offset="0%" stop-color="#96FCE9" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#18BCA9" stop-opacity="0.84"/>
+    </linearGradient>
+
+    <linearGradient id="glyph-white" x1="0.15" y1="0.0" x2="0.85" y2="1.0">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F2F6FC" stop-opacity="0.94"/>
+    </linearGradient>
+  </defs>
+
+  <g id="folder">
+    <path d="M 18 117 A 46 6.5 0 1 0 110 117 A 46 6.5 0 1 0 18 117 Z" fill="url(#tile-shadow)"/>
+    <path d="M 36 10 L 92 10 C 107 10 118 21 118 36 L 118 92 C 118 107 107 118 92 118 L 36 118 C 21 118 10 107 10 92 L 10 36 C 10 21 21 10 36 10 Z" fill="url(#tile-pearl)"/>
+    <path d="M 36 11.2 L 92 11.2 C 106.2 11.2 116.8 21.8 116.8 36 L 116.8 92 C 116.8 106.2 106.2 116.8 92 116.8 L 36 116.8 C 21.8 116.8 11.2 106.2 11.2 92 L 11.2 36 C 11.2 21.8 21.8 11.2 36 11.2 Z" fill="none" stroke="url(#tile-rim-light)" stroke-width="1.4"/>
+    <!-- Motif ground shadow -->
+    <path d="M 27 97 A 37 5.5 0 1 0 101 97 A 37 5.5 0 1 0 27 97 Z" fill="url(#motif-shadow)"/>
+    <!-- Blue folder layers (back tab, crisp paper sheet, cyan/azure glass front) -->
+    <path d="M 34 30 L 50 30 C 55 30 57 37 63 37 L 94 37 Q 102 37 102 45 L 102 88 Q 102 97 93 97 L 35 97 Q 26 97 26 88 L 26 38 Q 26 30 34 30 Z" fill="url(#folder-back)"/>
+    <path d="M 34 36 L 94 36 Q 97 36 97 39 L 97 52 L 31 52 L 31 39 Q 31 36 34 36 Z" fill="#FFFFFF" fill-opacity="0.95"/>
+    <path d="M 33 44 L 95 44 Q 102 44 102 51 L 102 88 Q 102 97 93 97 L 35 97 Q 26 97 26 88 L 26 51 Q 26 44 33 44 Z" fill="url(#folder-front)"/>
+    <path d="M 33 45.2 L 95 45.2" fill="none" stroke="url(#folder-lip)" stroke-width="1.5" stroke-linecap="round"/>
+  </g>
+
+  <g id="document">
+    <path d="M 18 117 A 46 6.5 0 1 0 110 117 A 46 6.5 0 1 0 18 117 Z" fill="url(#tile-shadow)"/>
+    <path d="M 36 10 L 92 10 C 107 10 118 21 118 36 L 118 92 C 118 107 107 118 92 118 L 36 118 C 21 118 10 107 10 92 L 10 36 C 10 21 21 10 36 10 Z" fill="url(#tile-cobalt)"/>
+    <path d="M 36 10 L 92 10 C 102 10 110 15 114.5 23 C 88 46 50 72 10 86 L 10 36 C 10 21 21 10 36 10 Z" fill="url(#tile-sheen)"/>
+    <path d="M 36 11.2 L 92 11.2 C 106.2 11.2 116.8 21.8 116.8 36 L 116.8 92 C 116.8 106.2 106.2 116.8 92 116.8 L 36 116.8 C 21.8 116.8 11.2 106.2 11.2 92 L 11.2 36 C 11.2 21.8 21.8 11.2 36 11.2 Z" fill="none" stroke="url(#tile-rim-dark)" stroke-width="1.4"/>
+    <!-- Folded ivory document with fine blue lines -->
+    <path d="M 41 25 L 74 25 Q 76.5 25 78.2 26.7 L 93.3 41.8 Q 95 43.5 95 46 L 95 95 Q 95 103 87 103 L 41 103 Q 33 103 33 95 L 33 33 Q 33 25 41 25 Z" fill="url(#doc-sheet)"/>
+    <path d="M 75 25.2 L 94.8 45 L 81 45 Q 75 45 75 39 Z" fill="url(#doc-curl)"/>
+    <!-- Blue title pill + fine blue ink lines -->
+    <path d="M 43 36 L 63 36 A 2.5 2.5 0 0 1 65.5 38.5 L 65.5 38.5 A 2.5 2.5 0 0 1 63 41 L 43 41 A 2.5 2.5 0 0 1 40.5 38.5 L 40.5 38.5 A 2.5 2.5 0 0 1 43 36 Z" fill="#1D54A8"/>
+    <path d="M 42.5 52 L 85.5 52 A 2 2 0 0 1 87.5 54 L 87.5 54 A 2 2 0 0 1 85.5 56 L 42.5 56 A 2 2 0 0 1 40.5 54 L 40.5 54 A 2 2 0 0 1 42.5 52 Z" fill="url(#doc-line-blue)"/>
+    <path d="M 42.5 63 L 85.5 63 A 2 2 0 0 1 87.5 65 L 87.5 65 A 2 2 0 0 1 85.5 67 L 42.5 67 A 2 2 0 0 1 40.5 65 L 40.5 65 A 2 2 0 0 1 42.5 63 Z" fill="url(#doc-line-blue)"/>
+    <path d="M 42.5 74 L 81.5 74 A 2 2 0 0 1 83.5 76 L 83.5 76 A 2 2 0 0 1 81.5 78 L 42.5 78 A 2 2 0 0 1 40.5 76 L 40.5 76 A 2 2 0 0 1 42.5 74 Z" fill="url(#doc-line-blue)"/>
+    <path d="M 42.5 85 L 72.5 85 A 2 2 0 0 1 74.5 87 L 74.5 87 A 2 2 0 0 1 72.5 89 L 42.5 89 A 2 2 0 0 1 40.5 87 L 40.5 87 A 2 2 0 0 1 42.5 85 Z" fill="url(#doc-line-blue)"/>
+  </g>
+
+  <g id="image">
+    <path d="M 18 117 A 46 6.5 0 1 0 110 117 A 46 6.5 0 1 0 18 117 Z" fill="url(#tile-shadow)"/>
+    <path d="M 36 10 L 92 10 C 107 10 118 21 118 36 L 118 92 C 118 107 107 118 92 118 L 36 118 C 21 118 10 107 10 92 L 10 36 C 10 21 21 10 36 10 Z" fill="url(#tile-pearl)"/>
+    <path d="M 36 11.2 L 92 11.2 C 106.2 11.2 116.8 21.8 116.8 36 L 116.8 92 C 116.8 106.2 106.2 116.8 92 116.8 L 36 116.8 C 21.8 116.8 11.2 106.2 11.2 92 L 11.2 36 C 11.2 21.8 21.8 11.2 36 11.2 Z" fill="none" stroke="url(#tile-rim-light)" stroke-width="1.4"/>
+    <!-- Rounded photo landscape frame with generous padding -->
+    <path d="M 41 25 L 87 25 Q 103 25 103 41 L 103 87 Q 103 103 87 103 L 41 103 Q 25 103 25 87 L 25 41 Q 25 25 41 25 Z" fill="url(#photo-sky)"/>
+    <!-- Warm sun orb -->
+    <path d="M 38 47 A 8.5 8.5 0 1 0 55 47 A 8.5 8.5 0 1 0 38 47 Z" fill="url(#photo-sun)"/>
+    <!-- Layered emerald landscape mountains -->
+    <path d="M 50 103 L 72 60 Q 75.5 53 79 60 L 103 91 L 103 87 Q 103 103 87 103 Z" fill="url(#photo-peak-back)"/>
+    <path d="M 25 87 L 25 78 L 46 53 Q 50 48 54 53 L 84 103 L 41 103 Q 25 103 25 87 Z" fill="url(#photo-peak-front)"/>
+    <path d="M 41 25.8 L 87 25.8 Q 102.2 25.8 102.2 41 L 102.2 87 Q 102.2 102.2 87 102.2 L 41 102.2 Q 25.8 102.2 25.8 87 L 25.8 41 Q 25.8 25.8 41 25.8 Z" fill="none" stroke="#0B3B4F" stroke-width="1.2" stroke-opacity="0.14"/>
+  </g>
+
+  <g id="audio">
+    <path d="M 18 117 A 46 6.5 0 1 0 110 117 A 46 6.5 0 1 0 18 117 Z" fill="url(#tile-shadow)"/>
+    <path d="M 36 10 L 92 10 C 107 10 118 21 118 36 L 118 92 C 118 107 107 118 92 118 L 36 118 C 21 118 10 107 10 92 L 10 36 C 10 21 21 10 36 10 Z" fill="url(#tile-audio)"/>
+    <path d="M 36 10 L 92 10 C 102 10 110 15 114.5 23 C 88 46 50 72 10 86 L 10 36 C 10 21 21 10 36 10 Z" fill="url(#tile-sheen)"/>
+    <path d="M 36 11.2 L 92 11.2 C 106.2 11.2 116.8 21.8 116.8 36 L 116.8 92 C 116.8 106.2 106.2 116.8 92 116.8 L 36 116.8 C 21.8 116.8 11.2 106.2 11.2 92 L 11.2 36 C 11.2 21.8 21.8 11.2 36 11.2 Z" fill="none" stroke="url(#tile-rim-dark)" stroke-width="1.4"/>
+    <!-- Bold beamed note shadow + white silhouette -->
+    <path d="M 52 39 L 87 31.5 Q 92 30.4 92 35.5 L 92 80 A 11.5 9.2 -18 1 1 83 72 L 83 47.5 L 57 53.2 L 57 85.5 A 11.5 9.2 -18 1 1 48 77.5 L 48 44.5 Q 48 39.9 52 39 Z" fill="#52031E" fill-opacity="0.22"/>
+    <path d="M 52 36.5 L 87 29 Q 92 27.9 92 33 L 92 77.5 A 11.5 9.2 -18 1 1 83 69.5 L 83 45 L 57 50.7 L 57 83 A 11.5 9.2 -18 1 1 48 75 L 48 42 Q 48 37.4 52 36.5 Z" fill="url(#glyph-white)"/>
+  </g>
+
+  <g id="video">
+    <path d="M 18 117 A 46 6.5 0 1 0 110 117 A 46 6.5 0 1 0 18 117 Z" fill="url(#tile-shadow)"/>
+    <path d="M 36 10 L 92 10 C 107 10 118 21 118 36 L 118 92 C 118 107 107 118 92 118 L 36 118 C 21 118 10 107 10 92 L 10 36 C 10 21 21 10 36 10 Z" fill="url(#tile-video)"/>
+    <path d="M 36 10 L 92 10 C 102 10 110 15 114.5 23 C 88 46 50 72 10 86 L 10 36 C 10 21 21 10 36 10 Z" fill="url(#tile-sheen)"/>
+    <path d="M 36 11.2 L 92 11.2 C 106.2 11.2 116.8 21.8 116.8 36 L 116.8 92 C 116.8 106.2 106.2 116.8 92 116.8 L 36 116.8 C 21.8 116.8 11.2 106.2 11.2 92 L 11.2 36 C 11.2 21.8 21.8 11.2 36 11.2 Z" fill="none" stroke="url(#tile-rim-dark)" stroke-width="1.4"/>
+    <!-- Film frame with chunky sprockets and bold play prism -->
+    <path d="M 36 30 L 92 30 Q 102 30 102 40 L 102 88 Q 102 98 92 98 L 36 98 Q 26 98 26 88 L 26 40 Q 26 30 36 30 Z" fill="#180852" fill-opacity="0.34" stroke="#FFFFFF" stroke-width="2.4" stroke-opacity="0.82"/>
+    <!-- Left and right film sprocket perforations -->
+    <path d="M 31 38 L 36 38 A 2 2 0 0 1 38 40 L 38 45 A 2 2 0 0 1 36 47 L 31 47 A 2 2 0 0 1 29 45 L 29 40 A 2 2 0 0 1 31 38 Z" fill="#FFFFFF" fill-opacity="0.90"/>
+    <path d="M 31 59.5 L 36 59.5 A 2 2 0 0 1 38 61.5 L 38 66.5 A 2 2 0 0 1 36 68.5 L 31 68.5 A 2 2 0 0 1 29 66.5 L 29 61.5 A 2 2 0 0 1 31 59.5 Z" fill="#FFFFFF" fill-opacity="0.90"/>
+    <path d="M 31 81 L 36 81 A 2 2 0 0 1 38 83 L 38 88 A 2 2 0 0 1 36 90 L 31 90 A 2 2 0 0 1 29 88 L 29 83 A 2 2 0 0 1 31 81 Z" fill="#FFFFFF" fill-opacity="0.90"/>
+    <path d="M 92 38 L 97 38 A 2 2 0 0 1 99 40 L 99 45 A 2 2 0 0 1 97 47 L 92 47 A 2 2 0 0 1 90 45 L 90 40 A 2 2 0 0 1 92 38 Z" fill="#FFFFFF" fill-opacity="0.90"/>
+    <path d="M 92 59.5 L 97 59.5 A 2 2 0 0 1 99 61.5 L 99 66.5 A 2 2 0 0 1 97 68.5 L 92 68.5 A 2 2 0 0 1 90 66.5 L 90 61.5 A 2 2 0 0 1 92 59.5 Z" fill="#FFFFFF" fill-opacity="0.90"/>
+    <path d="M 92 81 L 97 81 A 2 2 0 0 1 99 83 L 99 88 A 2 2 0 0 1 97 90 L 92 90 A 2 2 0 0 1 90 88 L 90 83 A 2 2 0 0 1 92 81 Z" fill="#FFFFFF" fill-opacity="0.90"/>
+    <!-- Centered play prism -->
+    <path d="M 55 50.5 Q 55 47.2 57.9 49 L 78.8 62.2 Q 81.6 64 78.8 65.8 L 57.9 79 Q 55 80.8 55 77.5 Z" fill="url(#glyph-white)"/>
+  </g>
+
+  <g id="archive">
+    <path d="M 18 117 A 46 6.5 0 1 0 110 117 A 46 6.5 0 1 0 18 117 Z" fill="url(#tile-shadow)"/>
+    <path d="M 36 10 L 92 10 C 107 10 118 21 118 36 L 118 92 C 118 107 107 118 92 118 L 36 118 C 21 118 10 107 10 92 L 10 36 C 10 21 21 10 36 10 Z" fill="url(#tile-archive)"/>
+    <path d="M 36 10 L 92 10 C 102 10 110 15 114.5 23 C 88 46 50 72 10 86 L 10 36 C 10 21 21 10 36 10 Z" fill="url(#tile-sheen)"/>
+    <path d="M 36 11.2 L 92 11.2 C 106.2 11.2 116.8 21.8 116.8 36 L 116.8 92 C 116.8 106.2 106.2 116.8 92 116.8 L 36 116.8 C 21.8 116.8 11.2 106.2 11.2 92 L 11.2 36 C 11.2 21.8 21.8 11.2 36 11.2 Z" fill="none" stroke="url(#tile-rim-dark)" stroke-width="1.4"/>
+    <!-- Chunky alternating zipper track -->
+    <path d="M 50 26 L 61.5 26 A 3 3 0 0 1 64.5 29 L 64.5 29 A 3 3 0 0 1 61.5 32 L 50 32 A 3 3 0 0 1 47 29 L 47 29 A 3 3 0 0 1 50 26 Z" fill="#FFFFFF" fill-opacity="0.94"/>
+    <path d="M 66.5 36 L 78 36 A 3 3 0 0 1 81 39 L 81 39 A 3 3 0 0 1 78 42 L 66.5 42 A 3 3 0 0 1 63.5 39 L 63.5 39 A 3 3 0 0 1 66.5 36 Z" fill="#FFFFFF" fill-opacity="0.90"/>
+    <path d="M 50 46 L 61.5 46 A 3 3 0 0 1 64.5 49 L 64.5 49 A 3 3 0 0 1 61.5 52 L 50 52 A 3 3 0 0 1 47 49 L 47 49 A 3 3 0 0 1 50 46 Z" fill="#FFFFFF" fill-opacity="0.94"/>
+    <!-- Sculpted zipper clasp pull -->
+    <path fill-rule="evenodd" d="M 54 60 L 74 60 Q 79 60 79 65 L 79 90 Q 79 101 64 101 Q 49 101 49 90 L 49 65 Q 49 60 54 60 Z M 58 75 L 70 75 Q 72 75 72 77 L 72 88.5 Q 72 92.5 64 92.5 Q 56 92.5 56 88.5 L 56 77 Q 56 75 58 75 Z" fill="url(#glyph-white)"/>
+  </g>
+
+  <g id="group">
+    <path d="M 18 117 A 46 6.5 0 1 0 110 117 A 46 6.5 0 1 0 18 117 Z" fill="url(#tile-shadow)"/>
+    <path d="M 36 10 L 92 10 C 107 10 118 21 118 36 L 118 92 C 118 107 107 118 92 118 L 36 118 C 21 118 10 107 10 92 L 10 36 C 10 21 21 10 36 10 Z" fill="url(#tile-group)"/>
+    <path d="M 36 10 L 92 10 C 102 10 110 15 114.5 23 C 88 46 50 72 10 86 L 10 36 C 10 21 21 10 36 10 Z" fill="url(#tile-sheen)"/>
+    <path d="M 36 11.2 L 92 11.2 C 106.2 11.2 116.8 21.8 116.8 36 L 116.8 92 C 116.8 106.2 106.2 116.8 92 116.8 L 36 116.8 C 21.8 116.8 11.2 106.2 11.2 92 L 11.2 36 C 11.2 21.8 21.8 11.2 36 11.2 Z" fill="none" stroke="url(#tile-rim-dark)" stroke-width="1.4"/>
+    <!-- 2x2 miniature frosted glass mosaic -->
+    <path d="M 36 27 L 51 27 C 57 27 60 30 60 36 L 60 51 C 60 57 57 60 51 60 L 36 60 C 30 60 27 57 27 51 L 27 36 C 27 30 30 27 36 27 Z" fill="url(#mosaic-tl)"/>
+    <path d="M 77 27 L 92 27 C 98 27 101 30 101 36 L 101 51 C 101 57 98 60 92 60 L 77 60 C 71 60 68 57 68 51 L 68 36 C 68 30 71 27 77 27 Z" fill="url(#mosaic-tr)"/>
+    <path d="M 36 68 L 51 68 C 57 68 60 71 60 77 L 60 92 C 60 98 57 101 51 101 L 36 101 C 30 101 27 98 27 92 L 27 77 C 27 71 30 68 36 68 Z" fill="url(#mosaic-bl)"/>
+    <path d="M 77 68 L 92 68 C 98 68 101 71 101 77 L 101 92 C 101 98 98 101 92 101 L 77 101 C 71 101 68 98 68 92 L 68 77 C 68 71 71 68 77 68 Z" fill="url(#mosaic-br)"/>
+  </g>
+</svg>

@@ -1,0 +1,865 @@
+// Modified for GlassGroups, December 2026.
+//! Desktop-folder synchronisation: fs-watcher batches, availability-guarded sync, manual refresh.
+
+use super::*;
+
+/// How long a new shortcut stays out of the desktop syncs for its target to be read off the UI
+/// thread (`hold_unread_shortcuts`).
+const LNK_HOLD_MAX: Duration = Duration::from_secs(5);
+
+/// How long the fences wait for a delete of our own before they show its progress
+/// (`holds_for_own_delete`): 200 files take 1.2 s on the test boxes.
+const DELETE_HOLD: Duration = Duration::from_millis(1500);
+
+/// How often a gone folder shown in a fence is looked for (`check_missing_portals`).
+const PORTAL_BACK_MS: u32 = 1500;
+
+/// How long Windows answers the listing of a folder on a share from the copy it has (the SMB
+/// client's directory cache): the pointer coming onto a fence again sooner asks for nothing.
+const SHARE_LISTING_KEPT: Duration = Duration::from_secs(10);
+
+/// True for a folder on a share (`\\server\share`, a mapped network drive). Its server may send
+/// no change notices at all (a scanner's or a NAS's share), and asking for it can keep the
+/// caller waiting until the network gives up.
+fn on_share(dir: &Path) -> bool {
+    matches!(shell::drive_kind(dir), "network" | "unc")
+}
+
+/// Starts a watcher on `dir` whose batches land in `pending` and poke the control window.
+pub(super) fn start_watcher(
+    dir: &Path,
+    control: HWND,
+    pending: Arc<Mutex<Vec<FsEvent>>>,
+) -> Result<DirWatcher> {
+    let control_hwnd = control.0 as isize;
+    DirWatcher::start(dir, move |events| {
+        queue_fs_changes(control_hwnd, &pending, events)
+    })
+}
+
+pub(super) fn queue_fs_changes(
+    control: isize,
+    pending: &Mutex<Vec<FsEvent>>,
+    events: Vec<FsEvent>,
+) {
+    let removed = events.iter().any(|event| matches!(event, FsEvent::Removed(_)));
+    if let Ok(mut batch) = pending.lock() {
+        batch.extend(events);
+    }
+    window::post_message(HWND(control as *mut _), WM_APP_FS_CHANGED, 0, removed as isize);
+}
+
+/// The user's and the public desktop folder.
+pub(super) fn desktop_folders() -> Vec<PathBuf> {
+    [shell::user_desktop(), shell::public_desktop()]
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// Watchers on the desktop folders `dirs`, each with its folder.
+pub(super) fn start_desktop_watchers(
+    dirs: Vec<PathBuf>,
+    control: HWND,
+    pending: &Arc<Mutex<Vec<FsEvent>>>,
+) -> Vec<(PathBuf, DirWatcher)> {
+    let mut watchers = Vec::new();
+    for dir in dirs {
+        match start_watcher(&dir, control, pending.clone()) {
+            Ok(w) => watchers.push((dir, w)),
+            Err(e) => {
+                tracing::warn!(dir = %dir.display(), place = shell::path_place(&dir), error = %e, "watcher failed")
+            }
+        }
+    }
+    watchers
+}
+
+impl App {
+    /// The desktop folder was moved while PecoFence runs (its Properties › Location › Move):
+    /// the item records follow it before the sync, as at startup, or every icon would read as
+    /// new and the rules would place them all again, the hand-placed ones too. Then the new
+    /// folder is watched instead of the old one.
+    fn follow_moved_desktop(&mut self, reason: &'static str) {
+        let Some(desk) = shell::user_desktop() else {
+            return;
+        };
+        let moved = self
+            .state
+            .config
+            .settings
+            .desktop_path
+            .as_deref()
+            .is_some_and(|known| {
+                pecofence_core::ItemKey::from_path(known)
+                    != pecofence_core::ItemKey::from_path(&desk.to_string_lossy())
+            });
+        if !moved {
+            return;
+        }
+        let n = self.state.migrate_desktop_path(&desk);
+        let folders = desktop_folders();
+        self.watchers.retain(|(dir, _)| folders.contains(dir));
+        let missing: Vec<PathBuf> = folders
+            .into_iter()
+            .filter(|d| !self.watchers.iter().any(|(p, _)| p == d))
+            .collect();
+        let started = start_desktop_watchers(missing, self.control.hwnd(), &self.fs_pending);
+        tracing::info!(
+            count = n,
+            reason,
+            to = %desk.display(),
+            watchers_started = started.len(),
+            "desktop folder moved while running; records migrated"
+        );
+        self.watchers.extend(started);
+        self.schedule_save();
+        if n > 0
+            && let Some(t) = &self.tray
+        {
+            t.show_info(
+                "PecoFence",
+                &pecofence_core::i18n::format(
+                    "检测到桌面文件夹已移动，已迁移 {0} 个项目的记录。",
+                    &[n.to_string()],
+                ),
+                false,
+            );
+        }
+    }
+
+    /// A watcher exits when its folder is deleted, renamed or unmounted. Once a minute, watch
+    /// the folders that are back again and show what they hold now.
+    pub(super) fn revive_watchers(&mut self) {
+        // A desktop folder without a running watcher: unreachable at startup (a network
+        // location) or its watcher exited. Per folder, since the public desktop's watcher may
+        // well run while the user's never started; only a folder readable now is tried.
+        self.watchers.retain(|(_, w)| w.is_running());
+        let back: Vec<PathBuf> = desktop_folders()
+            .into_iter()
+            .filter(|d| !self.watchers.iter().any(|(p, _)| p == d))
+            .filter(|d| std::fs::read_dir(d).is_ok())
+            .collect();
+        if !back.is_empty() {
+            let started = start_desktop_watchers(back, self.control.hwnd(), &self.fs_pending);
+            self.activity.watchers_restarted += started.len() as u32;
+            if !started.is_empty() {
+                self.watchers.extend(started);
+                window::post_message(self.control.hwnd(), WM_APP_FS_CHANGED, 0, 0);
+            }
+        }
+        self.portal_watchers.retain(|_, (_, w)| w.is_running());
+        // A folder on a share is read again, whatever its watcher says.
+        let ids: Vec<FenceId> = self.state.fences().iter().map(|f| f.id).collect();
+        for id in ids {
+            self.read_share_portal(id, "minute");
+        }
+        // A watcher follows its folder when the folder is renamed or moved away, and keeps
+        // running there: a local portal whose folder is no longer the one at its path drops
+        // it and reads the path again (missing, or the new folder made there).
+        let moved: Vec<FenceId> = self
+            .portal_watchers
+            .iter()
+            .filter(|(_, (dir, w))| shell::is_on_fixed_drive(dir) && !w.still_at(dir))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &moved {
+            tracing::info!(%id, "portal folder is no longer the one at its path; watcher dropped");
+            self.portal_watchers.remove(id);
+        }
+        // Portals without a watcher, plus those last read as missing: a folder renamed away
+        // and back keeps its watcher alive, and any batch meanwhile may have started one on a
+        // folder that came back without re-reading it.
+        let stale: Vec<FenceId> = self
+            .state
+            .fences()
+            .iter()
+            .filter(|f| {
+                self.state.portal_path(f.id).is_some()
+                    && (!self.portal_watchers.contains_key(&f.id)
+                        || self.state.portal_missing(f.id))
+            })
+            .map(|f| f.id)
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        self.ensure_portal_watchers();
+        let changed: Vec<FenceId> = stale
+            .into_iter()
+            .filter(|id| {
+                (self.portal_watchers.contains_key(id) || moved.contains(id))
+                    && self.state.refresh_portal(*id)
+            })
+            .collect();
+        // A portal whose subfolder went away is back at its root now: watch that at once.
+        if !moved.is_empty() {
+            self.ensure_portal_watchers();
+        }
+        self.refresh_portal_fences(&changed);
+        self.arm_portal_back_check();
+    }
+
+    /// The pointer came onto `fence`, which shows a folder. A local folder that was renamed,
+    /// moved or deleted keeps its watcher running (the handle follows the folder), and the
+    /// pass that notices it runs once a minute: looked at now, the fence says 找不到此文件夹
+    /// before the user acts on icons whose files are no longer there. One file-system call
+    /// per entry of the pointer, for folders on fixed drives only.
+    pub(super) fn portal_pointer_in(&mut self, fence: FenceId) {
+        self.read_share_portal(fence, "pointer");
+        let moved = self
+            .portal_watchers
+            .get(&fence)
+            .is_some_and(|(dir, w)| shell::is_on_fixed_drive(dir) && !w.still_at(dir));
+        if moved {
+            tracing::info!(%fence, "folder shown in a fence is no longer at its path; noticed as the pointer came onto it");
+            self.revive_watchers();
+        }
+    }
+
+    /// Lists the folder `id` shows again when it is on a share: once a minute
+    /// (`revive_watchers`), as the pointer comes onto the fence, and on F5. False when the
+    /// folder is not on a share.
+    ///
+    /// Windows answers every listing of a folder on a share from the copy it has, in every
+    /// program, for as long as a watch that was started after that copy is under way; a server
+    /// that sends no change notices (a scanner's or a NAS's share) never ends that watch. A
+    /// fence on such a folder showed what was there when PecoFence started, and F5 changed
+    /// nothing (feedback #267). So the watch of ours is ended, a new one started and the folder
+    /// listed after it, which Windows asks the server for. Both happen on a thread of their
+    /// own: a share that no longer answers keeps them waiting until the network gives up, and
+    /// the fences go on meanwhile. One listing per folder at a time. `by`: what asked.
+    pub(super) fn read_share_portal(&mut self, id: FenceId, by: &'static str) -> bool {
+        let Some(dir) = self.state.portal_path(id).filter(|d| on_share(d)) else {
+            return false;
+        };
+        if let Some((began, under_way)) = self.share_reads.get(&dir) {
+            let waited = began.elapsed();
+            if *under_way {
+                // A listing asked for a moment ago serves (another fence on the same folder);
+                // one that takes seconds gets a line.
+                if waited >= Duration::from_secs(5) {
+                    tracing::info!(%id, by, waited_s = waited.as_secs(), "folder on a share is still being read; not asked again");
+                }
+                return true;
+            }
+            if by == "pointer" && waited < SHARE_LISTING_KEPT {
+                return true;
+            }
+        }
+        // A watch that has ended (the server takes none) is left to `revive_watchers`: no
+        // watch is under way then, and the listing is the server's.
+        let watches = self.portal_watchers.len();
+        self.portal_watchers
+            .retain(|_, (d, w)| *d != dir || !w.is_running());
+        let rewatch = self.portal_watchers.len() < watches;
+        tracing::debug!(%id, by, rewatch, "folder on a share is read again");
+        let started = Instant::now();
+        let (jobs, control) = (self.light.jobs.clone(), self.control.hwnd().0 as isize);
+        let pending = self.fs_pending.clone();
+        let folder = dir.clone();
+        let spawned = std::thread::Builder::new()
+            .name("pecofence-share-read".into())
+            .spawn(move || {
+                let control_hwnd = HWND(control as *mut core::ffi::c_void);
+                let watcher = rewatch.then(|| {
+                    start_watcher(&folder, control_hwnd, pending).map_err(|e| e.to_string())
+                });
+                let entries = shell::enumerate_folder(&folder);
+                // As `AppState::refresh_portal` tells a folder that is gone from an empty one.
+                let missing = entries.is_empty() && !folder.is_dir();
+                let job: super::light_host::UiJob = Box::new(move |app: &mut App| {
+                    app.share_portal_read(folder, watcher, entries, missing, started)
+                });
+                Self::post_job(&jobs, control, job);
+            });
+        match spawned {
+            Ok(_) => {
+                self.share_reads.insert(dir, (started, true));
+                self.activity.share_reads += 1;
+            }
+            Err(e) => tracing::warn!(error = %e, "folder on a share: no thread to read it"),
+        }
+        true
+    }
+
+    /// The watch and the listing `read_share_portal` asked for have come: every fence that
+    /// shows `dir` now takes the listing (two fences on one folder share its items).
+    fn share_portal_read(
+        &mut self,
+        dir: PathBuf,
+        watcher: Option<std::result::Result<DirWatcher, String>>,
+        entries: Vec<shell::DesktopEntry>,
+        missing: bool,
+        started: Instant,
+    ) {
+        if let Some(read) = self.share_reads.get_mut(&dir) {
+            read.1 = false;
+        }
+        let ids: Vec<FenceId> = self
+            .state
+            .fences()
+            .iter()
+            .filter(|f| self.state.portal_path(f.id).as_deref() == Some(dir.as_path()))
+            .map(|f| f.id)
+            .collect();
+        match watcher {
+            Some(Ok(w)) => {
+                if let Some(first) = ids.first() {
+                    self.watcher_retry.remove(&dir);
+                    self.portal_watchers.insert(*first, (dir.clone(), w));
+                }
+            }
+            Some(Err(e)) => {
+                tracing::warn!(place = shell::path_place(&dir), error = %e, "portal watcher failed");
+                // As in `ensure_portal_watchers`: a share that kept the try waiting is tried
+                // again later and later.
+                if started.elapsed() > Duration::from_secs(1) {
+                    self.back_off_watcher(dir.clone());
+                }
+            }
+            None => {}
+        }
+        let mut changed = Vec::new();
+        for id in ids {
+            if self
+                .state
+                .set_portal_listing(id, &dir, entries.clone(), missing, started)
+            {
+                changed.push(id);
+            }
+        }
+        // Another fence on the same folder, or a watch that had ended, gets its watch here.
+        self.ensure_portal_watchers();
+        self.refresh_portal_fences(&changed);
+    }
+
+    /// While a fence shows a folder that is gone (deleted, renamed away, an undo yet to come),
+    /// look for it every `PORTAL_BACK_MS` instead of only at the minute's `revive_watchers`: a
+    /// folder made again is back in its fence within a second or two. Only folders on a local
+    /// drive are looked for this often (asking a share can block until the network gives up).
+    pub(super) fn arm_portal_back_check(&mut self) {
+        if self.portal_back_armed {
+            return;
+        }
+        let missing = self.missing_local_portals();
+        if missing.is_empty() {
+            return;
+        }
+        tracing::info!(
+            missing = missing.len(),
+            every_ms = PORTAL_BACK_MS,
+            "folder shown in a fence is gone; looking for it"
+        );
+        self.portal_back_armed = true;
+        window::set_timer(self.control.hwnd(), TIMER_PORTAL_BACK, PORTAL_BACK_MS);
+    }
+
+    /// The fences showing a folder on a local drive that was last read as missing.
+    fn missing_local_portals(&self) -> Vec<PathBuf> {
+        self.state
+            .fences()
+            .iter()
+            .filter(|f| self.state.portal_missing(f.id))
+            .filter_map(|f| self.state.portal_path(f.id))
+            .filter(|p| matches!(shell::drive_kind(p), "fixed" | "removable"))
+            .collect()
+    }
+
+    /// TIMER_PORTAL_BACK: a missing folder that exists again is watched and read now; the
+    /// check goes on while any is still missing.
+    pub(super) fn check_missing_portals(&mut self) {
+        self.portal_back_armed = false;
+        let missing = self.missing_local_portals();
+        let back = missing.iter().filter(|p| p.is_dir()).count();
+        if back > 0 {
+            tracing::info!(
+                back,
+                missing = missing.len(),
+                "folder shown in a fence is back"
+            );
+            self.revive_watchers();
+        }
+        // Quietly: the line above already said it is being looked for.
+        if !self.missing_local_portals().is_empty() {
+            self.portal_back_armed = true;
+            window::set_timer(self.control.hwnd(), TIMER_PORTAL_BACK, PORTAL_BACK_MS);
+        }
+    }
+
+    /// Whether a batch of folder changes waits for the delete of our own that is running:
+    /// every event in it is one of that delete's files going (or the batch is a bare notice,
+    /// the Recycle Bin's), and the delete has not been held for `DELETE_HOLD` yet.
+    fn holds_for_own_delete(&mut self, events: &[FsEvent]) -> bool {
+        if self.deleting.is_empty() {
+            self.delete_hold = None;
+            return false;
+        }
+        let own = events.iter().all(|e| {
+            matches!(e, FsEvent::Removed(p) | FsEvent::Modified(p) if self.deleting.contains(p))
+        });
+        own && self.delete_hold.get_or_insert_with(Instant::now).elapsed() < DELETE_HOLD
+    }
+
+    /// `desktop`: the batch carries a shell notice or a menu's request, so the desktop is
+    /// synced whatever folders its events name.
+    pub(super) fn on_fs_changed(&mut self, desktop: bool) {
+        let events: Vec<FsEvent> = self
+            .fs_pending
+            .lock()
+            .map(|mut p| p.drain(..).collect())
+            .unwrap_or_default();
+        // A delete of our own is running and this batch is nothing but its files going: the
+        // fences show it when the delete is done (`drain_fileops` comes here again), all its
+        // icons leaving together as in an Explorer window. They used to leave in lumps, one
+        // per batch (200 files: at 0.35 s, 0.85 s and 1.25 s). A delete that takes longer than
+        // `DELETE_HOLD` shows its progress batch by batch as before.
+        if self.holds_for_own_delete(&events) {
+            let held = events.len();
+            if let Ok(mut pending) = self.fs_pending.lock() {
+                pending.splice(0..0, events);
+            }
+            let left =
+                DELETE_HOLD.saturating_sub(self.delete_hold.map_or(DELETE_HOLD, |t| t.elapsed()));
+            window::set_timer(self.control.hwnd(), TIMER_FS, left.as_millis() as u32 + 10);
+            // The batch's request to sync the desktop (a shell notice, a menu) waits with it.
+            self.delete_held_desktop |= desktop;
+            tracing::debug!(
+                held,
+                desktop,
+                deleting = self.deleting.len(),
+                left_ms = left.as_millis() as u64,
+                "desktop change batch held: a delete of our own is still running"
+            );
+            return;
+        }
+        let desktop = desktop | std::mem::take(&mut self.delete_held_desktop);
+        tracing::debug!(count = events.len(), "desktop change batch");
+        // What a shell drop onto a virtual fence writes after the fact (a shortcut per item)
+        // goes into that fence: the new shortcuts of the first batch that has any. Other files
+        // that land meanwhile, and paths already routed elsewhere, are left alone.
+        if let Some((fence, since)) = self.shell_drop_claim {
+            if since.elapsed() > Duration::from_secs(SHELL_DROP_CLAIM_SECS) {
+                self.shell_drop_claim = None;
+            } else if let Some(desktop) = shell::user_desktop() {
+                for ev in &events {
+                    if let FsEvent::Added(p) = ev
+                        && p.parent() == Some(desktop.as_path())
+                        && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+                        && !self.pending_routes.iter().any(|r| r.path == *p)
+                    {
+                        self.pending_routes.push(PendingRoute {
+                            fence,
+                            path: p.clone(),
+                            since: Instant::now(),
+                            rename: false,
+                        });
+                        self.shell_drop_claim = None;
+                    }
+                }
+            }
+        }
+        // Files let go on the bare desktop a few pixels beside a fence were meant for that fence
+        // (`Command::NewDesktopIconsAt`): Explorer's desktop took the drop, so the files that
+        // are new on the desktop go into the fence, as files dropped on the fence itself. A
+        // copy of several files writes them one after another: each batch that brings some
+        // makes the claim stand for the next (`BesideDrop::until`). The first batch is
+        // selected and the fence takes the keyboard; the later ones join that selection only
+        // while its record is still there, that is, while the user has not selected anything
+        // else (`select_pasted`): they never take the selection or the keyboard back.
+        if let Some(mut claim) = self.beside_drop.take()
+            && Instant::now() < claim.until
+            && let Some(desktop) = shell::user_desktop()
+        {
+            let fence = claim.fence;
+            let new: Vec<PathBuf> = events
+                .iter()
+                .filter_map(|ev| match ev {
+                    FsEvent::Added(p)
+                        if p.parent() == Some(desktop.as_path())
+                            && !self.pending_routes.iter().any(|r| r.path == *p) =>
+                    {
+                        Some(p.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            if !new.is_empty() {
+                let first = claim.claimed.is_empty();
+                let joined = !first
+                    && self
+                        .pasted
+                        .as_ref()
+                        .is_some_and(|p| p.beside && p.fence == fence);
+                tracing::info!(
+                    %fence,
+                    files = new.len(),
+                    before = claim.claimed.len(),
+                    selected = first || joined,
+                    "new desktop files after a drop beside a fence: they go into it"
+                );
+                for path in &new {
+                    self.pending_routes.push(PendingRoute {
+                        fence,
+                        path: path.clone(),
+                        since: Instant::now(),
+                        rename: false,
+                    });
+                }
+                claim.claimed.extend(new.iter().cloned());
+                if first {
+                    self.dropped_files_expected(fence, new, Vec::new(), &[], None);
+                    if let Some(p) = self.pasted.as_mut() {
+                        p.beside = true;
+                    }
+                } else if let Some(p) = self
+                    .pasted
+                    .as_mut()
+                    .filter(|p| p.beside && p.fence == fence)
+                {
+                    // Its own record, not the one of a paste into the fence meanwhile.
+                    p.paths.extend(new);
+                }
+                claim.until = (Instant::now() + super::dnd::DROP_PLACE_FOR).min(claim.end);
+            }
+            self.beside_drop = Some(claim);
+        }
+        // Copies a paste is still making go into the fence pasted into, before the sync below
+        // would file them by the rules.
+        self.claim_pasted_duplicates(None);
+        // Pair RENAMED_OLD/RENAMED_NEW so the item keeps its fence membership.
+        let mut pending_old: Option<PathBuf> = None;
+        let mut renamed = 0usize;
+        for ev in &events {
+            match ev {
+                FsEvent::RenamedOld(p) => pending_old = Some(p.clone()),
+                FsEvent::RenamedNew(new) => {
+                    if let Some(old) = pending_old.take()
+                        && self.state.rename_item(&old, new)
+                    {
+                        renamed += 1;
+                        tracing::info!(from = %old.display(), to = %new.display(), "item renamed in place");
+                    }
+                }
+                _ => pending_old = None,
+            }
+        }
+        // Only the portals showing a folder this batch touched are re-read (each re-read asks
+        // the shell for the names of new entries; a buffer overflow re-reads everything).
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        let mut all = false;
+        for ev in &events {
+            match ev {
+                FsEvent::Overflow => all = true,
+                FsEvent::Added(p)
+                | FsEvent::Removed(p)
+                | FsEvent::Modified(p)
+                | FsEvent::RenamedOld(p)
+                | FsEvent::RenamedNew(p) => {
+                    if let Some(d) = p.parent()
+                        && !dirs.iter().any(|x| x == d)
+                    {
+                        dirs.push(d.to_path_buf());
+                    }
+                }
+            }
+        }
+        self.smart_folders_changed(&dirs, all);
+        // A batch that touched only portal folders (a download landing in one) leaves the
+        // desktop alone, unless a shell notice (the Recycle Bin after a delete in that portal)
+        // or a menu landed in the same batch; an empty batch is one of those on its own.
+        let desktops = [shell::user_desktop(), shell::public_desktop()];
+        let touches_desktop = desktop
+            || all
+            || dirs.is_empty()
+            || dirs
+                .iter()
+                .any(|d| desktops.iter().flatten().any(|x| x == d));
+        let t0 = Instant::now();
+        let report = if touches_desktop {
+            self.sync_desktop_if_available("fs change")
+        } else {
+            crate::state::SyncReport::default()
+        };
+        let t_sync = t0.elapsed();
+        // Taken at each sync of this batch, so nothing an earlier sync left is shown later.
+        let arrived = self.state.take_arrived();
+        self.route_pending_creation();
+        let added: Vec<PathBuf> = events
+            .iter()
+            .filter_map(|e| match e {
+                FsEvent::Added(p) => Some(p.clone()),
+                _ => None,
+            })
+            .collect();
+        self.route_to_menu_monitor(&added);
+        if all {
+            self.refresh_portals();
+        } else {
+            self.refresh_portals_in(&dirs);
+        }
+        let t_portals = t0.elapsed() - t_sync;
+        tracing::debug!(
+            sync_ms = t_sync.as_secs_f32() * 1000.0,
+            portals_ms = t_portals.as_secs_f32() * 1000.0,
+            "fs change batch timing"
+        );
+        if report.changed() || renamed > 0 {
+            tracing::info!(?report, "desktop resynced");
+            // Renamed / modified files may have new icons; a file that just arrived (moved in
+            // by the shell) may have been extracted while it was still landing. Once per icon
+            // key: a file being written reports several events, documents of one type share
+            // a key, and each invalidation scans the whole icon and bitmap caches.
+            let mut invalidated: HashSet<pecofence_core::IconKey> = HashSet::new();
+            for ev in &events {
+                if let FsEvent::Modified(p) | FsEvent::RenamedNew(p) | FsEvent::Added(p) = ev
+                    && let Some(id) = self.state.item_by_path(p)
+                    && let Some(item) = self.state.item(id)
+                    && invalidated.insert(item.icon_key.clone())
+                {
+                    self.ctx.icons.borrow_mut().invalidate(&item.icon_key);
+                    // Draw keys are `<cache_key><variant>@<px>`: drop every size / variant.
+                    self.ctx
+                        .bitmaps
+                        .borrow_mut()
+                        .remove_prefix(&IconCache::cache_key(&item.icon_key));
+                }
+            }
+            let t1 = Instant::now();
+            self.refresh_all();
+            // A fence drawn before the invalidation above (the one a new file was made in,
+            // `route_pending_creation`) lost the icon request it had just made, and
+            // `refresh_all` leaves a fence with the same items alone: such a fence asks again.
+            // (With animations on the layout glide's next frame did; with them off the new
+            // folder kept its loading tile for as long as its name box was open.)
+            for w in self.fences.values() {
+                w.redraw_if_pending_icons();
+            }
+            // A new file that came after the others in a fence too short for all its icons
+            // stood below its edge and looked as if it never came (feedback #230): the fence
+            // scrolls to the last one that came.
+            if touches_desktop {
+                let mut seen = HashSet::new();
+                for (fence, item) in arrived.iter().rev() {
+                    if seen.insert(*fence)
+                        && let Some(w) = self.window_for(*fence)
+                    {
+                        w.reveal_arrived(*item);
+                    }
+                }
+            }
+            tracing::debug!(
+                refresh_all_ms = t1.elapsed().as_secs_f32() * 1000.0,
+                "fs change refresh timing"
+            );
+            self.schedule_save();
+        }
+        // Files of a paste that this batch brought in are selected in their fence.
+        self.select_pasted();
+        self.push_workspace_summary();
+        // A folder shown in a fence that this batch took away is looked for from now on.
+        self.arm_portal_back_check();
+    }
+
+    /// TIMER_TMP_SETTLE: the `.tmp` the rules held back are old enough now.
+    pub(super) fn sync_settled_tmp(&mut self) {
+        let report = self.sync_desktop_if_available("tmp settled");
+        if report.changed() {
+            self.refresh_all();
+            self.schedule_save();
+            self.push_workspace_summary();
+        }
+    }
+
+    /// Reconciles the item table with the desktop — unless the desktop folder is unreachable
+    /// (removable / network drive), in which case nothing is orphaned and we retry later.
+    pub(super) fn sync_desktop_if_available(
+        &mut self,
+        reason: &'static str,
+    ) -> crate::state::SyncReport {
+        if !shell::desktop_available() {
+            if !self.desktop_unavailable {
+                tracing::warn!(reason, "desktop folder unavailable; keeping item records");
+                if let Some(t) = &self.tray {
+                    t.show_info(
+                        "PecoFence",
+                        pecofence_core::i18n::text(
+                            "桌面文件夹暂时无法访问（位于移动磁盘或网络位置），各项目所在的栅栏和位置都会保留。",
+                        ),
+                        true,
+                    );
+                }
+            }
+            self.desktop_unavailable = true;
+            return crate::state::SyncReport::default();
+        }
+        if self.desktop_unavailable {
+            tracing::info!(reason, "desktop folder is back");
+            self.desktop_unavailable = false;
+        }
+        self.follow_moved_desktop(reason);
+        let started = Instant::now();
+        let (mut entries, unread) = shell::enumerate_desktop_reporting();
+        // With the real icons hidden, the Recycle Bin and the other special desktop items would
+        // be unreachable: surface the ones Windows shows inside the inbox fence. When the
+        // setting is off they drop out of the listing and are orphaned (hidden) at once.
+        if self.state.config.settings.hide_real_icons && !self.no_hide_icons {
+            if self._shell_watch.is_none() {
+                // No change notices for the Recycle Bin: ask it every time.
+                shell::recycle_bin_changed();
+            }
+            entries.extend(shell::enumerate_special_desktop_items());
+        }
+        self.hold_unread_shortcuts(reason, &mut entries);
+        let listed = started.elapsed();
+        // The files a paste or a drop is bringing go into their fence with this pass
+        // (`route_pending_creation` then only gives them their place between its icons).
+        if !self.pending_routes.is_empty() {
+            let routes = (self.pending_routes.iter())
+                .map(|r| (ItemKey::from_path(&r.path.to_string_lossy()), r.fence))
+                .collect();
+            self.state.set_routes_for_new(routes);
+        }
+        let report = self.state.sync_desktop_partly_read(&entries, &unread);
+        if !self.pending_routes.is_empty() {
+            self.state.set_routes_for_new(HashMap::new());
+        }
+        let synced = started.elapsed() - listed;
+        if let Some(at) = self.state.take_tmp_settle_at() {
+            let wait_s = (at - pecofence_core::now_unix()).max(0) as u32;
+            window::set_timer(self.control.hwnd(), TIMER_TMP_SETTLE, wait_s * 1000 + 500);
+        }
+        tracing::debug!(
+            reason,
+            items = entries.len(),
+            ?unread,
+            ?report,
+            list_ms = listed.as_secs_f32() * 1000.0,
+            sync_ms = synced.as_secs_f32() * 1000.0,
+            "desktop synced"
+        );
+        report
+    }
+
+    /// New shortcuts whose target is not read yet stay out of this pass: the rules ask for the
+    /// target (类型：程序), and reading it here made every fence stand still while Windows
+    /// looked at the new files (40 new shortcuts at once: 1.4 to 3.5 s). Their targets are read
+    /// off the UI thread (`lnk_targets`), and the pass after that files them
+    /// (`lnk_targets_read`). Only passes that follow a change on the desktop wait like this:
+    /// at the start and after an operation of our own everything is filed at once. A shortcut
+    /// whose target has not come within [`LNK_HOLD_MAX`] is read by the pass itself.
+    fn hold_unread_shortcuts(
+        &mut self,
+        reason: &'static str,
+        entries: &mut Vec<shell::DesktopEntry>,
+    ) {
+        let before = std::mem::take(&mut self.lnk_held);
+        let mut held: HashMap<PathBuf, Instant> = HashMap::new();
+        let mut waited_too_long = 0usize;
+        if self.state.config.rules.keep_updated
+            && matches!(reason, "fs change" | "housekeeping" | "tmp settled")
+        {
+            entries.retain(|e| {
+                // A shortcut of no bytes is still being written: the rules leave it out.
+                if e.is_folder
+                    || e.size == 0
+                    || e.origin == shell::EntryOrigin::Namespace
+                    || !e.file_name.to_lowercase().ends_with(".lnk")
+                    || self.state.live_item_by_path(&e.path).is_some()
+                {
+                    return true;
+                }
+                let path = e.path.to_string_lossy();
+                if lnk_targets::known(&path, Some(e.mtime)).is_some() {
+                    return true;
+                }
+                let since = before.get(&e.path).copied().unwrap_or_else(Instant::now);
+                if since.elapsed() > LNK_HOLD_MAX {
+                    waited_too_long += 1;
+                    return true;
+                }
+                lnk_targets::ask(&path, Some(e.mtime));
+                held.insert(e.path.clone(), since);
+                false
+            });
+        }
+        if !held.is_empty() || !before.is_empty() || waited_too_long > 0 {
+            tracing::debug!(
+                reason,
+                waiting = held.len(),
+                waited_before = before.len(),
+                waited_too_long,
+                "new shortcuts stay out of the sync until their targets are read off the UI thread"
+            );
+        }
+        if !held.is_empty() {
+            // Should no answer come (no thread for the drive), the pass after this wait reads
+            // them itself.
+            window::set_timer(
+                self.control.hwnd(),
+                lnk_targets::TIMER_LNK_HELD,
+                LNK_HOLD_MAX.as_millis() as u32 + 200,
+            );
+        }
+        self.lnk_held = held;
+    }
+
+    /// F5: re-read what this fence shows (portal folder or desktop) and its icons, like
+    /// Explorer's refresh.
+    pub(super) fn manual_refresh(&mut self, fence: FenceId) {
+        let host = self.state.host_of(fence);
+        let active = self.state.active_tab_of(host);
+        let portal = self.state.portal_path(active).is_some();
+        if portal {
+            // A folder on a share is listed away from this thread, behind a new watch.
+            if !self.read_share_portal(active, "f5") {
+                if crate::glassgroups::active()
+                    && let Some(dir) = self.state.portal_path(active)
+                {
+                    self.request_group_read(active, dir, group_reads::Reason::Refresh);
+                } else {
+                    self.state.refresh_portal(active);
+                }
+            }
+            // A watcher that exited with its folder is started again now that the user asks,
+            // an unreachable folder's too.
+            self.portal_watchers.retain(|_, (_, w)| w.is_running());
+            if let Some(dir) = self.state.portal_path(active) {
+                self.watcher_retry.remove(&dir);
+            }
+            self.ensure_portal_watchers();
+        } else {
+            // The user asks: the bin is asked at once, also while its worker rests.
+            shell::recycle_bin_changed_by_us();
+            let report = self.sync_desktop_if_available("manual refresh");
+            self.route_pending_creation();
+            if report.changed() {
+                self.schedule_save();
+            }
+        }
+        if let Some(f) = self.state.fence(active) {
+            let keys: Vec<_> = self
+                .state
+                .items_of(f)
+                .iter()
+                .map(|it| it.icon_key.clone())
+                .collect();
+            let mut icons = self.ctx.icons.borrow_mut();
+            let mut bitmaps = self.ctx.bitmaps.borrow_mut();
+            for k in keys {
+                icons.invalidate(&k);
+                bitmaps.remove_prefix(&IconCache::cache_key(&k));
+            }
+        }
+        if portal {
+            // Another portal on the same folder shares the items just re-read.
+            self.refresh_portal_fences(&[active]);
+        } else {
+            self.refresh_fence(active);
+        }
+        if let Some(w) = self.fences.get(&host) {
+            w.drop_icons();
+        }
+        self.push_workspace_summary();
+    }
+}

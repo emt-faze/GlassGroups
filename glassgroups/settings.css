@@ -1,0 +1,9 @@
+/* GlassGroups 0.1 embeds these styles into its own settings page. */
+#page-about .card:has([data-bind="usageStats"]),
+#page-about .card:has(#starRepo),
+#page-about .card:has(#openManual),
+#rateCard, #feedbackHeading, #feedbackHeading + p, #fbCrashNote, .fb-form,
+#page-about .card:has(#fbAttach), #fbPreviewBox, .fb-foot {display:none !important}
+#page-about .name {letter-spacing:-.025em}
+.brand-name {font-weight:650}
+#hoverSpeedCard, .card:has([data-bind="rollUp.switchTabOnHover"]) {display:none !important}

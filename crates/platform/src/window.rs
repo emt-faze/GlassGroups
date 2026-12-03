@@ -1,0 +1,1455 @@
+// Modified for the GlassGroups distribution, December 2026.
+//! Top-level window creation with a per-window message handler closure.
+//!
+//! This replaces `windows-window` because fence windows need full control over class
+//! registration (double clicks, no background brush), initial placement, show behaviour
+//! (never activate) and multi-window lifetime (`WM_DESTROY` must not quit the process).
+
+use crate::bindings::*;
+use crate::wide::to_wide;
+use windows_core::{Error, PCWSTR, Result};
+
+mod hover_timer;
+pub use hover_timer::{post_after_one_ms, prepare_hover_timer};
+
+/// Per-window message handler. Return `Some(result)` to handle the message, `None` to fall
+/// through to `DefWindowProcW`.
+///
+/// Handlers are `Fn` (not `FnMut`) and may be invoked re-entrantly: a handler that calls
+/// `SetWindowPos`/`ShowWindow`/`ReleaseCapture` receives the resulting messages synchronously
+/// while it is still running. Keep per-window state in `Rc<RefCell<_>>` and release borrows
+/// before calling such APIs.
+pub type MessageHandler = Box<dyn Fn(HWND, u32, usize, isize) -> Option<isize>>;
+
+pub fn set_title(hwnd: HWND, title: &str) {
+    let wide = to_wide(title);
+    // SAFETY: the UTF-16 buffer is null-terminated and valid throughout the call.
+    unsafe {
+        let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
+    }
+}
+
+struct State {
+    handler: std::rc::Rc<dyn Fn(HWND, u32, usize, isize) -> Option<isize>>,
+}
+
+/// Window style bits as `u32`, independent of the generated constant types.
+pub mod style {
+    use crate::bindings as b;
+    pub const POPUP: u32 = b::WS_POPUP;
+    pub const VISIBLE: u32 = b::WS_VISIBLE as u32;
+    pub const THICKFRAME: u32 = b::WS_THICKFRAME as u32;
+    pub const CLIPCHILDREN: u32 = b::WS_CLIPCHILDREN as u32;
+    pub const CLIPSIBLINGS: u32 = b::WS_CLIPSIBLINGS as u32;
+    pub const CAPTION: u32 = b::WS_CAPTION as u32;
+    pub const SYSMENU: u32 = b::WS_SYSMENU as u32;
+    pub const OVERLAPPEDWINDOW: u32 = b::WS_OVERLAPPEDWINDOW as u32;
+
+    pub const EX_NOACTIVATE: u32 = b::WS_EX_NOACTIVATE as u32;
+    pub const EX_TOOLWINDOW: u32 = b::WS_EX_TOOLWINDOW as u32;
+    pub const EX_NOREDIRECTIONBITMAP: u32 = b::WS_EX_NOREDIRECTIONBITMAP as u32;
+    pub const EX_LAYERED: u32 = b::WS_EX_LAYERED as u32;
+    pub const EX_TRANSPARENT: u32 = b::WS_EX_TRANSPARENT as u32;
+    pub const EX_TOPMOST: u32 = b::WS_EX_TOPMOST as u32;
+}
+
+/// `SetWindowPos` flags as `u32`.
+pub mod swp {
+    use crate::bindings as b;
+    pub const NOACTIVATE: u32 = b::SWP_NOACTIVATE as u32;
+    pub const NOMOVE: u32 = b::SWP_NOMOVE as u32;
+    pub const NOSIZE: u32 = b::SWP_NOSIZE as u32;
+    pub const NOZORDER: u32 = b::SWP_NOZORDER as u32;
+    pub const NOOWNERZORDER: u32 = b::SWP_NOOWNERZORDER as u32;
+    pub const SHOWWINDOW: u32 = b::SWP_SHOWWINDOW as u32;
+    pub const HIDEWINDOW: u32 = b::SWP_HIDEWINDOW as u32;
+    pub const FRAMECHANGED: u32 = b::SWP_FRAMECHANGED as u32;
+    pub const NOSENDCHANGING: u32 = b::SWP_NOSENDCHANGING as u32;
+    pub const NOREDRAW: u32 = b::SWP_NOREDRAW as u32;
+    pub const ASYNCWINDOWPOS: u32 = b::SWP_ASYNCWINDOWPOS as u32;
+}
+
+/// Z-order insertion targets for `set_bounds_z`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZOrder {
+    Keep,
+    Bottom,
+    Top,
+    NoTopMost,
+    After(HWND),
+}
+
+/// Opts in to per-monitor-v2 DPI awareness. Call once, before creating any window.
+pub fn set_process_dpi_awareness_v2() -> bool {
+    // SAFETY: plain FFI call.
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).as_bool() }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ClassOptions {
+    /// Receive `WM_LBUTTONDBLCLK` and friends.
+    pub double_clicks: bool,
+    /// Solid class background (COLORREF 0x00BBGGRR); `None` = no background painting.
+    pub background: Option<u32>,
+}
+
+/// A registered window class; keep it alive while windows of this class exist.
+pub struct WindowClass {
+    name: Vec<u16>,
+}
+
+impl WindowClass {
+    pub fn register(name: &str, options: ClassOptions) -> Result<Self> {
+        let name = to_wide(name);
+        let mut style = 0u32;
+        if options.double_clicks {
+            style |= CS_DBLCLKS as u32;
+        }
+        // SAFETY: the class struct is fully initialized and `name` outlives the call.
+        unsafe {
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                style,
+                lpfnWndProc: Some(wndproc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: HINSTANCE::default(),
+                hIcon: HICON::default(),
+                hCursor: LoadCursorW(None, IDC_ARROW),
+                hbrBackground: match options.background {
+                    Some(c) => CreateSolidBrush(COLORREF(c)),
+                    None => HBRUSH::default(),
+                },
+                lpszMenuName: PCWSTR::null(),
+                lpszClassName: PCWSTR(name.as_ptr()),
+                hIconSm: HICON::default(),
+            };
+            if RegisterClassExW(&wc).0 == 0 {
+                return Err(Error::from_thread());
+            }
+        }
+        Ok(Self { name })
+    }
+
+    fn name_ptr(&self) -> PCWSTR {
+        PCWSTR(self.name.as_ptr())
+    }
+}
+
+impl Drop for WindowClass {
+    fn drop(&mut self) {
+        // SAFETY: the class was registered by us; failure (windows still alive) is ignored.
+        unsafe {
+            let _ = UnregisterClassW(self.name_ptr(), None);
+        }
+    }
+}
+
+pub struct WindowBuilder<'a> {
+    class: &'a WindowClass,
+    title: Vec<u16>,
+    style: u32,
+    ex_style: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    parent: Option<HWND>,
+}
+
+impl<'a> WindowBuilder<'a> {
+    pub fn new(class: &'a WindowClass) -> Self {
+        Self {
+            class,
+            title: to_wide(""),
+            style: style::POPUP,
+            ex_style: 0,
+            x: CW_USEDEFAULT,
+            y: CW_USEDEFAULT,
+            width: CW_USEDEFAULT,
+            height: CW_USEDEFAULT,
+            parent: None,
+        }
+    }
+
+    pub fn title(mut self, title: &str) -> Self {
+        self.title = to_wide(title);
+        self
+    }
+
+    pub fn style(mut self, style: u32) -> Self {
+        self.style = style;
+        self
+    }
+
+    pub fn ex_style(mut self, ex_style: u32) -> Self {
+        self.ex_style = ex_style;
+        self
+    }
+
+    /// Outer window rectangle in physical pixels (screen coordinates).
+    pub fn bounds(mut self, x: i32, y: i32, width: i32, height: i32) -> Self {
+        self.x = x;
+        self.y = y;
+        self.width = width;
+        self.height = height;
+        self
+    }
+
+    pub fn parent(mut self, parent: HWND) -> Self {
+        self.parent = Some(parent);
+        self
+    }
+
+    /// Creates the window (hidden). Call `show_no_activate` to display it.
+    pub fn create(self, handler: MessageHandler) -> Result<Window> {
+        // SAFETY: all string buffers outlive the call; the state box is owned by the window
+        // and freed in WM_NCDESTROY.
+        unsafe {
+            let hwnd = CreateWindowExW(
+                self.ex_style,
+                self.class.name_ptr(),
+                PCWSTR(self.title.as_ptr()),
+                self.style & !style::VISIBLE,
+                self.x,
+                self.y,
+                self.width,
+                self.height,
+                self.parent,
+                None,
+                None,
+                None,
+            );
+            if hwnd.0.is_null() {
+                return Err(Error::from_thread());
+            }
+            let state = Box::new(State {
+                handler: std::rc::Rc::from(handler),
+            });
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+            Ok(Window { hwnd })
+        }
+    }
+}
+
+/// An owned top-level window. Destroyed on drop.
+pub struct Window {
+    hwnd: HWND,
+}
+
+impl Window {
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    pub fn show_no_activate(&self) {
+        // SAFETY: valid HWND.
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    pub fn hide(&self) {
+        // SAFETY: valid HWND.
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        // SAFETY: valid HWND.
+        unsafe { IsWindowVisible(self.hwnd).as_bool() }
+    }
+
+    /// Moves/resizes without activating or changing z-order.
+    pub fn set_bounds(&self, x: i32, y: i32, width: i32, height: i32) -> Result<()> {
+        self.set_bounds_z(x, y, width, height, ZOrder::Keep, 0)
+    }
+
+    /// Re-run nonclient layout after installing a custom frame handler. `create` installs
+    /// its handler after CreateWindowEx, so the first NCCALCSIZE used DefWindowProc.
+    pub fn recalculate_frame(&self) -> Result<()> {
+        self.set_bounds_z(
+            0,
+            0,
+            0,
+            0,
+            ZOrder::Keep,
+            swp::NOMOVE | swp::NOSIZE | swp::FRAMECHANGED,
+        )
+    }
+
+    pub fn set_bounds_z(
+        &self,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        z: ZOrder,
+        extra_flags: u32,
+    ) -> Result<()> {
+        let mut flags = swp::NOACTIVATE | swp::NOOWNERZORDER | extra_flags;
+        let insert_after = match z {
+            ZOrder::Keep => {
+                flags |= swp::NOZORDER;
+                None
+            }
+            ZOrder::Bottom => Some(HWND_BOTTOM),
+            ZOrder::Top => Some(HWND_TOP),
+            ZOrder::NoTopMost => Some(HWND_NOTOPMOST),
+            ZOrder::After(h) => Some(h),
+        };
+        // SAFETY: valid HWND.
+        unsafe { SetWindowPos(self.hwnd, insert_after, x, y, width, height, flags).ok() }
+    }
+
+    /// Outer rectangle in screen pixels.
+    pub fn window_rect(&self) -> RECT {
+        let mut rect = RECT::default();
+        // SAFETY: valid HWND, out-pointer to a local.
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut rect);
+        }
+        rect
+    }
+
+    /// Client size in pixels.
+    pub fn client_size(&self) -> (i32, i32) {
+        let mut rect = RECT::default();
+        // SAFETY: valid HWND, out-pointer to a local.
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rect);
+        }
+        (rect.right - rect.left, rect.bottom - rect.top)
+    }
+
+    pub fn dpi(&self) -> u32 {
+        // SAFETY: valid HWND.
+        unsafe { GetDpiForWindow(self.hwnd) }
+    }
+
+    pub fn set_timer(&self, id: usize, interval_ms: u32) {
+        // SAFETY: valid HWND; timer messages arrive through the window procedure.
+        unsafe {
+            let _ = SetTimer(Some(self.hwnd), id, interval_ms, None);
+        }
+    }
+
+    /// Timer that the scheduler may delay by up to `tolerance_ms` to batch wakeups.
+    pub fn set_coalescable_timer(&self, id: usize, interval_ms: u32, tolerance_ms: u32) {
+        // SAFETY: valid HWND.
+        unsafe {
+            let _ = SetCoalescableTimer(Some(self.hwnd), id, interval_ms, None, tolerance_ms);
+        }
+    }
+
+    pub fn kill_timer(&self, id: usize) {
+        // SAFETY: valid HWND.
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), id);
+        }
+    }
+
+    pub fn post_message(&self, msg: u32, wparam: usize, lparam: isize) {
+        // SAFETY: valid HWND.
+        unsafe {
+            let _ = PostMessageW(Some(self.hwnd), msg, WPARAM(wparam), LPARAM(lparam));
+        }
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        // SAFETY: destroying a window we created; IsWindow guards double destruction.
+        unsafe {
+            if IsWindow(Some(self.hwnd)).as_bool() {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+/// Posts a message to any window (thread-safe).
+/// Constant per-window alpha for a `WS_EX_LAYERED` window (0 = invisible, 255 = opaque).
+pub fn set_layered_alpha(hwnd: HWND, alpha: u8) {
+    // SAFETY: plain FFI call.
+    unsafe {
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA as u32);
+    }
+}
+
+/// Synchronous `SendMessageW`.
+pub fn send_message(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> isize {
+    // SAFETY: plain FFI call.
+    unsafe { SendMessageW(hwnd, msg, WPARAM(wparam), LPARAM(lparam)).0 }
+}
+
+pub fn post_message(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) {
+    // SAFETY: plain FFI call.
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), msg, WPARAM(wparam), LPARAM(lparam));
+    }
+}
+
+/// The owner handed to the shell for one open (`ShellExecuteEx`'s `hwnd`): a hidden window
+/// made for that open.
+///
+/// Windows hangs two things on the owner. A box it shows for the open (「快捷方式存在问题」 for
+/// a shortcut whose target is gone) is owned by it: without an owner the box stood in the
+/// taskbar as a window of its own, and owned by a fence it switches that fence off until it
+/// is closed. And the UAC prompt of a program that asks for administrator rights comes to the
+/// front only when the owner is the foreground window or belongs to it: with PecoFence's own
+/// hidden window as the owner the prompt waited minimized in the taskbar while a fence was in
+/// front (GitHub #284, 0.5.2 and 0.5.3).
+///
+/// So the hidden window belongs to the foreground window when that is a window of the calling
+/// thread (a fence, the Peek's dimmer), which stays in front. When it is not (a search row
+/// was opened: the Peek has ended and the window in front before it is back), the hidden
+/// window takes the foreground itself, which Windows allows the program the last key or click
+/// went to. Made on the UI thread and used on the thread that opens; dropped (on either
+/// thread) it asks the hidden window to close, which the UI thread's message loop then does.
+pub struct OpenOwner {
+    hwnd: isize,
+    hidden: bool,
+    /// The hidden window belongs to the foreground window.
+    of_front: bool,
+    /// The hidden window took the foreground.
+    took_front: bool,
+}
+
+impl OpenOwner {
+    /// `fallback`: the owner when the hidden window cannot be made; the hidden window is at
+    /// its place, so that a box Windows places by its owner comes up where it did with
+    /// `fallback` as the owner.
+    pub fn new(fallback: HWND) -> Self {
+        let class = to_wide("STATIC");
+        // SAFETY: plain FFI calls; the class name outlives them. The window is of a system
+        // class, whose window procedure destroys it on WM_CLOSE.
+        unsafe {
+            let front = GetForegroundWindow();
+            let of_front =
+                !front.0.is_null() && GetWindowThreadProcessId(front, None) == GetCurrentThreadId();
+            let mut at = RECT::default();
+            let _ = GetWindowRect(fallback, &mut at);
+            let hidden = CreateWindowExW(
+                WS_EX_TOOLWINDOW as u32,
+                PCWSTR(class.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                at.left,
+                at.top,
+                at.right - at.left,
+                at.bottom - at.top,
+                of_front.then_some(front),
+                None,
+                None,
+                None,
+            );
+            if hidden.0.is_null() {
+                return Self {
+                    hwnd: fallback.0 as isize,
+                    hidden: false,
+                    of_front: false,
+                    took_front: false,
+                };
+            }
+            Self {
+                hwnd: hidden.0 as isize,
+                hidden: true,
+                of_front,
+                took_front: !of_front && SetForegroundWindow(hidden).as_bool(),
+            }
+        }
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        HWND(self.hwnd as *mut core::ffi::c_void)
+    }
+
+    /// For the log: the hidden window belongs to the foreground window.
+    pub fn of_front(&self) -> bool {
+        self.of_front
+    }
+
+    /// For the log: the hidden window took the foreground (the foreground window was not this
+    /// thread's). Both false: the UAC prompt of this open may wait in the taskbar.
+    pub fn took_front(&self) -> bool {
+        self.took_front
+    }
+}
+
+impl Drop for OpenOwner {
+    fn drop(&mut self) {
+        if self.hidden {
+            post_message(self.hwnd(), WM_CLOSE as u32, 0, 0);
+        }
+    }
+}
+
+/// Captures the mouse for `hwnd`.
+pub fn set_capture(hwnd: HWND) {
+    // SAFETY: plain FFI call.
+    unsafe {
+        let _ = SetCapture(hwnd);
+    }
+}
+
+/// The window that currently owns mouse capture on this thread (null if none).
+pub fn get_capture() -> HWND {
+    // SAFETY: plain FFI call.
+    unsafe { GetCapture() }
+}
+
+pub fn release_capture() {
+    // SAFETY: plain FFI call.
+    unsafe {
+        let _ = ReleaseCapture();
+    }
+}
+
+/// Requests `WM_MOUSELEAVE` for `hwnd`.
+pub fn track_mouse_leave(hwnd: HWND) {
+    let mut tme = TRACKMOUSEEVENT {
+        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE as u32,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    // SAFETY: struct outlives the call.
+    unsafe {
+        let _ = TrackMouseEvent(&mut tme);
+    }
+}
+
+/// Modal Yes / No warning box owned by `owner`; true only for Yes. No is the default button,
+/// so a stray Enter keeps things as they are. Pumps messages like any modal loop: call it
+/// with no `RefCell` borrow of window state held.
+pub fn confirm(owner: HWND, text: &str, caption: &str) -> bool {
+    let text = to_wide(text);
+    let caption = to_wide(caption);
+    let flags = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND;
+    // SAFETY: both strings are NUL-terminated and outlive the call.
+    unsafe {
+        MessageBoxW(
+            Some(owner),
+            PCWSTR(text.as_ptr()),
+            PCWSTR(caption.as_ptr()),
+            flags as u32,
+        ) == IDYES
+    }
+}
+
+/// Modal warning box with OK owned by `owner`, for something the user did that cannot be done.
+/// Pumps messages like [`confirm`].
+pub fn warn(owner: Option<HWND>, text: &str, caption: &str) {
+    let text = to_wide(text);
+    let caption = to_wide(caption);
+    let flags = MB_OK | MB_ICONWARNING | MB_SETFOREGROUND;
+    // SAFETY: both strings are NUL-terminated and outlive the call.
+    unsafe {
+        MessageBoxW(
+            owner,
+            PCWSTR(text.as_ptr()),
+            PCWSTR(caption.as_ptr()),
+            flags as u32,
+        );
+    }
+}
+
+/// Presses and releases `vk` as if typed (the modifiers held stay as they are): a shortcut
+/// PecoFence registered but does not want this time goes on to the window in front.
+pub fn send_key(vk: u32) {
+    // SAFETY: plain FFI calls injecting one key press.
+    unsafe {
+        keybd_event(vk as u8, 0, 0, 0);
+        keybd_event(vk as u8, 0, KEYEVENTF_KEYUP as u32, 0);
+    }
+}
+
+/// Is the given virtual key currently down?
+pub fn key_down(vk: u32) -> bool {
+    // SAFETY: plain FFI call.
+    unsafe { (GetKeyState(vk as i32) as u16 & 0x8000) != 0 }
+}
+
+/// Is the given virtual key physically down right now? Unlike [`key_down`] this does not
+/// depend on the thread's message-queue key state, so it also sees modifiers pressed while
+/// another application has the keyboard focus (fences never activate).
+pub fn key_down_async(vk: u32) -> bool {
+    // SAFETY: plain FFI call.
+    unsafe { GetAsyncKeyState(vk as i32) < 0 }
+}
+
+/// Brings this thread's key state up to date when it still has a mouse button down that is up
+/// by now; true when that was the case. Windows ignores the keyboard in a popup menu for as
+/// long as a button counts as held, so a menu that starts in that state takes neither Esc nor
+/// the arrow keys until a click in it. On Windows 10 1809 that happened to the tray menu after
+/// a right-click on the tray icon (#219): the button went up in Explorer's window and this
+/// thread had not read that yet. Reading the queue once does it (nothing is removed from it).
+pub fn sync_mouse_buttons() -> bool {
+    /// `PeekMessageW`: look, leave the message in the queue.
+    const PM_NOREMOVE: u32 = 0;
+    let stale = |vk: i32| key_down(vk as u32) && !key_down_async(vk as u32);
+    if !stale(VK_LBUTTON) && !stale(VK_RBUTTON) {
+        return false;
+    }
+    let mut msg = MSG::default();
+    // SAFETY: plain FFI call with a valid out-pointer.
+    unsafe {
+        let _ = PeekMessageW(
+            &mut msg,
+            None,
+            WM_MOUSEMOVE as u32,
+            WM_MOUSEMOVE as u32,
+            PM_NOREMOVE,
+        );
+    }
+    true
+}
+
+/// Is `vk` down now, or was it pressed since the previous call? The "since" part is best
+/// effort (another program's query can take it), but it catches a press shorter than the
+/// caller's polling interval most of the time. Call once to forget earlier presses.
+pub fn key_pressed_async(vk: u32) -> bool {
+    // SAFETY: plain FFI call.
+    let state = unsafe { GetAsyncKeyState(vk as i32) };
+    state < 0 || state & 1 != 0
+}
+
+/// Is the primary mouse button physically down ([`key_down_async`] sees physical buttons)?
+pub fn primary_button_down_async() -> bool {
+    let vk = if crate::rawinput::buttons_swapped() {
+        VK_RBUTTON
+    } else {
+        VK_LBUTTON
+    };
+    key_down_async(vk as u32)
+}
+
+/// Is the secondary mouse button physically down (see [`primary_button_down_async`])?
+pub fn secondary_button_down_async() -> bool {
+    let vk = if crate::rawinput::buttons_swapped() {
+        VK_LBUTTON
+    } else {
+        VK_RBUTTON
+    };
+    key_down_async(vk as u32)
+}
+
+/// Was the secondary mouse button pressed since this was asked last, or is it down now?
+/// `GetAsyncKeyState` also tells of a press that began after the previous call (its lowest
+/// bit), so a press shorter than the time between two polls still counts. Another program
+/// that asks for the same button takes that bit away; the button being down is seen anyway.
+pub fn secondary_button_pressed_async() -> bool {
+    let vk = if crate::rawinput::buttons_swapped() {
+        VK_LBUTTON
+    } else {
+        VK_RBUTTON
+    };
+    // SAFETY: plain FFI call.
+    let state = unsafe { GetAsyncKeyState(vk) } as u16;
+    state & 0x8001 != 0
+}
+
+thread_local! {
+    /// Where [`PressWatch`] posts the presses it sees, and with which message.
+    static PRESS_TARGET: std::cell::Cell<(HWND, u32)> =
+        const { std::cell::Cell::new((HWND(std::ptr::null_mut()), 0)) };
+}
+
+/// While it lives, every press of a mouse button anywhere on the screen is posted to the
+/// target window: `lparam` is the screen point (x in the low word, y in the high word, both
+/// signed), `wparam` the button message. A low-level mouse hook on this thread, so a quick tap
+/// on a touchpad, pressed and released between two looks at the button state, counts too.
+pub struct PressWatch(HHOOK);
+
+impl PressWatch {
+    pub fn start(target: HWND, message: u32) -> Option<Self> {
+        PRESS_TARGET.set((target, message));
+        // SAFETY: a low-level hook needs no module handle.
+        let hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(press_watch_proc), None, 0) };
+        (!hook.0.is_null()).then_some(Self(hook))
+    }
+}
+
+impl Drop for PressWatch {
+    fn drop(&mut self) {
+        // SAFETY: balances SetWindowsHookExW.
+        unsafe {
+            let _ = UnhookWindowsHookEx(self.0);
+        }
+    }
+}
+
+unsafe extern "system" fn press_watch_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let m = wparam.0 as u32;
+    if code >= 0
+        && [
+            WM_LBUTTONDOWN as u32,
+            WM_RBUTTONDOWN as u32,
+            WM_MBUTTONDOWN as u32,
+            WM_XBUTTONDOWN as u32,
+        ]
+        .contains(&m)
+    {
+        // SAFETY: for WH_MOUSE_LL, lParam points to an MSLLHOOKSTRUCT, which starts with the
+        // pointer's position; plain FFI calls.
+        let pt = unsafe { *(lparam.0 as *const POINT) };
+        // A press on one of this thread's popup menus (a fence's menu) is the menu's.
+        let on_menu = unsafe {
+            let under = WindowFromPoint(pt);
+            GetWindowThreadProcessId(under, None) == GetCurrentThreadId()
+                && crate::desktop::class_name(under) == "#32768"
+        };
+        if !on_menu {
+            let (target, message) = PRESS_TARGET.get();
+            let packed = (pt.x as u16 as u32 | ((pt.y as u16 as u32) << 16)) as isize;
+            post_message(target, message, m as usize, packed);
+        }
+    }
+    // SAFETY: passes the event on unchanged.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// Gives `hwnd` the keyboard focus (a no-op unless this thread owns the foreground queue).
+pub fn set_focus(hwnd: HWND) {
+    // SAFETY: plain FFI call.
+    unsafe {
+        let _ = SetFocus(Some(hwnd));
+    }
+}
+
+/// System drag threshold in pixels (SM_CXDRAG / SM_CYDRAG).
+pub fn drag_threshold() -> (i32, i32) {
+    // SAFETY: plain FFI calls.
+    unsafe {
+        (
+            GetSystemMetrics(SM_CXDRAG).max(4),
+            GetSystemMetrics(SM_CYDRAG).max(4),
+        )
+    }
+}
+
+/// Windows' "working in background" pointer (the arrow with the busy ring); not among the
+/// generated bindings.
+const IDC_APPSTARTING: PCWSTR = PCWSTR(32650 as _);
+
+/// Has Windows ask the window under the pointer for its cursor again (WM_SETCURSOR): what
+/// decides the cursor changed and the mouse did not move.
+pub fn refresh_cursor() {
+    let pt = cursor_pos();
+    // SAFETY: plain FFI call; the pointer stays where it is.
+    unsafe {
+        let _ = SetCursorPos(pt.x, pt.y);
+    }
+}
+
+/// Sets the cursor to a standard shape.
+pub fn set_standard_cursor(kind: StandardCursor) {
+    let id = match kind {
+        StandardCursor::Arrow => IDC_ARROW,
+        StandardCursor::SizeAll => IDC_SIZEALL,
+        StandardCursor::SizeWE => IDC_SIZEWE,
+        StandardCursor::Hand => IDC_HAND,
+        StandardCursor::IBeam => IDC_IBEAM,
+        StandardCursor::AppStarting => IDC_APPSTARTING,
+        StandardCursor::No => IDC_NO,
+    };
+    // SAFETY: loading a shared system cursor.
+    unsafe {
+        let c = LoadCursorW(None, id);
+        let _ = SetCursor(Some(c));
+    }
+}
+
+/// Sets the cursor to `cursor`, an `HCURSOR` another component made (a web page's).
+pub fn set_cursor_handle(cursor: *mut core::ffi::c_void) {
+    if !cursor.is_null() {
+        // SAFETY: a cursor handle; SetCursor only reads it.
+        unsafe {
+            let _ = SetCursor(Some(HICON(cursor)));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StandardCursor {
+    Arrow,
+    SizeAll,
+    SizeWE,
+    Hand,
+    IBeam,
+    /// The arrow with the busy ring: something works in the background, clicks still count.
+    AppStarting,
+    /// The "not allowed" sign.
+    No,
+}
+
+/// Requests `WM_NCMOUSELEAVE` for `hwnd` (non-client hover tracking).
+pub fn track_mouse_leave_nc(hwnd: HWND) {
+    let mut tme = TRACKMOUSEEVENT {
+        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: (TME_LEAVE | TME_NONCLIENT) as u32,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    // SAFETY: struct outlives the call.
+    unsafe {
+        let _ = TrackMouseEvent(&mut tme);
+    }
+}
+
+pub fn set_timer(hwnd: HWND, id: usize, interval_ms: u32) {
+    // SAFETY: plain FFI call.
+    unsafe {
+        let _ = SetTimer(Some(hwnd), id, interval_ms, None);
+    }
+}
+
+pub fn kill_timer(hwnd: HWND, id: usize) {
+    // SAFETY: plain FFI call.
+    unsafe {
+        let _ = KillTimer(Some(hwnd), id);
+    }
+}
+
+/// Outer size of any window in pixels.
+pub fn window_rect_size(hwnd: HWND) -> (i32, i32) {
+    let r = window_rect(hwnd);
+    (r.right - r.left, r.bottom - r.top)
+}
+
+/// Paints what is waiting to be painted in the window and its children now, instead of when
+/// the message loop is next idle (`UpdateWindow`).
+pub fn paint_now(hwnd: HWND) {
+    // SAFETY: plain FFI call.
+    unsafe {
+        let _ = UpdateWindow(hwnd);
+    }
+}
+
+/// Brings a window to the foreground (activating it).
+pub fn bring_to_front(hwnd: HWND) {
+    // SAFETY: plain FFI call.
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// Like [`bring_to_front`], for when the triggering input went to another process (a drag on
+/// Explorer's desktop), so the foreground lock refuses the switch. An empty injected mouse
+/// event (no movement, no buttons) makes this process the source of the last input, after
+/// which the retry is allowed; PowerToys' WindowHelpers do the same. Returns whether `hwnd`
+/// is now in the foreground.
+pub fn claim_foreground(hwnd: HWND) -> bool {
+    // SAFETY: plain FFI calls; the injected event carries no flags, so it has no effect.
+    unsafe {
+        if SetForegroundWindow(hwnd).as_bool() {
+            return true;
+        }
+        mouse_event(0, 0, 0, 0, 0);
+        SetForegroundWindow(hwnd).as_bool()
+    }
+}
+
+pub fn set_coalescable_timer(hwnd: HWND, id: usize, interval_ms: u32, tolerance_ms: u32) {
+    // SAFETY: plain FFI call.
+    unsafe {
+        let _ = SetCoalescableTimer(Some(hwnd), id, interval_ms, None, tolerance_ms);
+    }
+}
+
+/// Set once [`post_quit`] or [`quit_after`] posted WM_QUIT: a nested message loop that took it
+/// can tell its caller to quit after all.
+static QUIT_POSTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this process asked its UI thread to quit.
+pub fn quit_posted() -> bool {
+    QUIT_POSTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Posts WM_QUIT to the calling (UI) thread after `ms` milliseconds (test tooling, and 退出
+/// once the fences have faded out).
+pub fn quit_after(ms: u32) {
+    // SAFETY: plain FFI call.
+    let thread = unsafe { GetCurrentThreadId() };
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+        QUIT_POSTED.store(true, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: posting to a thread id obtained above.
+        unsafe {
+            let _ = PostThreadMessageW(thread, WM_QUIT as u32, WPARAM(0), LPARAM(0));
+        }
+    });
+}
+
+/// A named mutex that guarantees a single running instance per session.
+pub struct SingleInstance(HANDLE);
+
+impl SingleInstance {
+    /// Returns `None` when another instance already holds the mutex.
+    pub fn acquire(name: &str) -> Option<Self> {
+        let w = to_wide(name);
+        // SAFETY: plain FFI calls; the handle is released on drop.
+        unsafe {
+            let h = CreateMutexW(None, false, PCWSTR(w.as_ptr()));
+            if h.0.is_null() {
+                return None;
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS as u32 {
+                let _ = CloseHandle(h);
+                return None;
+            }
+            Some(Self(h))
+        }
+    }
+
+    /// Whether a running instance holds `name`. Never creates it: a mutex held even for a
+    /// moment would turn away an instance starting then.
+    pub fn is_held(name: &str) -> bool {
+        windows_core::link!("kernel32.dll" "system" fn OpenMutexW(access: u32, inherit: windows_core::BOOL, name: PCWSTR) -> HANDLE);
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const ERROR_ACCESS_DENIED: u32 = 5;
+        let w = to_wide(name);
+        // SAFETY: plain FFI calls; the handle is closed at once.
+        unsafe {
+            let h = OpenMutexW(SYNCHRONIZE, false.into(), PCWSTR(w.as_ptr()));
+            if h.0.is_null() {
+                // An elevated instance's mutex can exist without granting this process access.
+                return GetLastError() == ERROR_ACCESS_DENIED;
+            }
+            let _ = CloseHandle(h);
+            true
+        }
+    }
+}
+
+impl Drop for SingleInstance {
+    fn drop(&mut self) {
+        // SAFETY: we own the handle.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Client size of `hwnd` in pixels.
+pub fn client_size_of(hwnd: HWND) -> (i32, i32) {
+    let mut rect = RECT::default();
+    // SAFETY: out-pointer to a local; a window that is gone leaves it empty.
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut rect);
+    }
+    (rect.right - rect.left, rect.bottom - rect.top)
+}
+
+/// Explicitly shows an interactive window, restoring it only if minimized.
+/// SetWindowPos is intentional: a process started hidden must still be able to open
+/// settings later, and reopening an already maximized window must preserve its size.
+pub fn show_normal(hwnd: HWND) {
+    const SW_RESTORE: i32 = 9;
+    // SAFETY: plain FFI call.
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            (SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER) as u32,
+        );
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// Limits where `hwnd` draws and takes clicks to the union of `rects` (window-relative px; an
+/// empty list leaves it no area at all). None gives it its whole rectangle again.
+pub fn set_window_region(hwnd: HWND, rects: Option<&[RECT]>) {
+    windows_core::link!("gdi32.dll" "system" fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> isize);
+    windows_core::link!("gdi32.dll" "system" fn CombineRgn(dst: isize, a: isize, b: isize, mode: i32) -> i32);
+    windows_core::link!("gdi32.dll" "system" fn DeleteObject(object: isize) -> windows_core::BOOL);
+    windows_core::link!("user32.dll" "system" fn SetWindowRgn(hwnd: HWND, rgn: isize, redraw: windows_core::BOOL) -> i32);
+    const RGN_OR: i32 = 2;
+    // SAFETY: plain GDI calls on regions created here; the window owns the region once
+    // SetWindowRgn succeeds, else it is deleted here.
+    unsafe {
+        let Some(rects) = rects else {
+            SetWindowRgn(hwnd, 0, windows_core::BOOL(1));
+            return;
+        };
+        let rgn = CreateRectRgn(0, 0, 0, 0);
+        if rgn == 0 {
+            return;
+        }
+        for r in rects {
+            let part = CreateRectRgn(r.left, r.top, r.right, r.bottom);
+            if part != 0 {
+                CombineRgn(rgn, rgn, part, RGN_OR);
+                let _ = DeleteObject(part);
+            }
+        }
+        if SetWindowRgn(hwnd, rgn, windows_core::BOOL(1)) == 0 {
+            let _ = DeleteObject(rgn);
+        }
+    }
+}
+
+/// Outer rectangle of any window in screen pixels.
+pub fn window_rect(hwnd: HWND) -> RECT {
+    let mut rect = RECT::default();
+    // SAFETY: out-pointer to a local; an invalid HWND just leaves it zeroed.
+    unsafe {
+        let _ = GetWindowRect(hwnd, &mut rect);
+    }
+    rect
+}
+
+/// Moves/resizes any window without activating it or changing its z-order.
+pub fn set_window_bounds(hwnd: HWND, x: i32, y: i32, width: i32, height: i32) -> Result<()> {
+    // SAFETY: plain FFI call on a caller-supplied HWND.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            width,
+            height,
+            swp::NOACTIVATE | swp::NOZORDER | swp::NOOWNERZORDER,
+        )
+        .ok()
+    }
+}
+
+/// A window's new place in a batch ([`set_window_positions`]); without `size` it keeps its own.
+#[derive(Clone, Copy, Debug)]
+pub struct WindowPos {
+    pub hwnd: HWND,
+    pub x: i32,
+    pub y: i32,
+    pub size: Option<(i32, i32)>,
+}
+
+/// Moves/resizes several top-level windows of this thread in one step (`DeferWindowPos`):
+/// Windows applies every position before any of the windows hears of its own, so no composed
+/// frame shows one of them at its new place beside another at its old one. Activation and
+/// z-order stay. One `SetWindowPos` per window when the batch cannot be built.
+pub fn set_window_positions(positions: &[WindowPos]) {
+    let flags = |p: &WindowPos| {
+        let keep = swp::NOACTIVATE | swp::NOZORDER | swp::NOOWNERZORDER;
+        if p.size.is_some() {
+            keep
+        } else {
+            keep | swp::NOSIZE
+        }
+    };
+    // SAFETY: plain FFI calls on caller-supplied HWNDs. A failed DeferWindowPos returns null
+    // and has freed the batch; the windows then move one by one.
+    unsafe {
+        let mut batch = if positions.len() > 1 {
+            BeginDeferWindowPos(positions.len() as i32)
+        } else {
+            HDWP::default()
+        };
+        for p in positions {
+            if batch.0.is_null() {
+                break;
+            }
+            let (w, h) = p.size.unwrap_or_default();
+            batch = DeferWindowPos(batch, p.hwnd, None, p.x, p.y, w, h, flags(p));
+        }
+        if !batch.0.is_null() && EndDeferWindowPos(batch).as_bool() {
+            return;
+        }
+        if positions.len() > 1 {
+            tracing::debug!(
+                windows = positions.len(),
+                "window positions applied one by one: the batch was refused"
+            );
+        }
+        for p in positions {
+            let (w, h) = p.size.unwrap_or_default();
+            let _ = SetWindowPos(p.hwnd, None, p.x, p.y, w, h, flags(p));
+        }
+    }
+}
+
+/// Moves any window's top-left to (`x`, `y`), keeping its size, activation and z-order.
+pub fn move_window_to(hwnd: HWND, x: i32, y: i32) -> Result<()> {
+    // SAFETY: plain FFI call on a caller-supplied HWND.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            0,
+            0,
+            swp::NOACTIVATE | swp::NOZORDER | swp::NOOWNERZORDER | swp::NOSIZE,
+        )
+        .ok()
+    }
+}
+
+/// Inside a `WM_GETMINMAXINFO` handler: sets the minimum tracking size in pixels.
+///
+/// # Safety
+/// `lparam` must be the `MINMAXINFO*` of the message being processed.
+pub unsafe fn minmaxinfo_set_min_track(lparam: isize, min_w: i32, min_h: i32) {
+    let info = lparam as *mut MINMAXINFO;
+    if !info.is_null() {
+        // SAFETY: caller guarantees a live MINMAXINFO.
+        unsafe {
+            (*info).ptMinTrackSize = POINT { x: min_w, y: min_h };
+        }
+    }
+}
+
+/// Inside a `WM_WINDOWPOSCHANGING` handler: forbids z-order changes not initiated by us.
+///
+/// # Safety
+/// `lparam` must be the `WINDOWPOS*` of a `WM_WINDOWPOSCHANGING` message being processed.
+pub unsafe fn windowpos_deny_zorder_change(lparam: isize) {
+    let pos = lparam as *mut WINDOWPOS;
+    if !pos.is_null() {
+        // SAFETY: caller guarantees a live WINDOWPOS.
+        unsafe { (*pos).flags |= swp::NOZORDER };
+    }
+}
+
+/// Inside a `WM_WINDOWPOSCHANGED` handler: the window has another place or size, or was shown
+/// or hidden. False when it only went to another place among the windows.
+///
+/// # Safety
+/// `lparam` must be the `WINDOWPOS*` of a `WM_WINDOWPOSCHANGED` message being processed.
+pub unsafe fn windowpos_place_changed(lparam: isize) -> bool {
+    // SAFETY: caller guarantees a live WINDOWPOS.
+    let Some(pos) = (unsafe { (lparam as *const WINDOWPOS).as_ref() }) else {
+        return true;
+    };
+    let still = swp::NOMOVE | swp::NOSIZE;
+    pos.flags & still != still || pos.flags & (swp::SHOWWINDOW | swp::HIDEWINDOW) != 0
+}
+
+/// A pending pure move of a top-level window, in screen pixels.
+///
+/// # Safety
+/// `lparam` must be the live `WINDOWPOS*` of `WM_WINDOWPOSCHANGING`.
+pub unsafe fn windowpos_move_rect(lparam: isize, current: RECT) -> Option<RECT> {
+    let pos = unsafe { (lparam as *const WINDOWPOS).as_ref()? };
+    if pos.flags & swp::NOMOVE != 0
+        || (pos.flags & swp::NOSIZE == 0
+            && (pos.cx != current.right - current.left || pos.cy != current.bottom - current.top))
+        || (pos.x == current.left && pos.y == current.top)
+    {
+        return None;
+    }
+    Some(RECT {
+        left: pos.x,
+        top: pos.y,
+        right: pos.x + current.right - current.left,
+        bottom: pos.y + current.bottom - current.top,
+    })
+}
+
+windows_core::link!("user32.dll" "system" fn GetMouseMovePointsEx(size: u32, point: *const MouseMovePoint, buffer: *mut MouseMovePoint, count: i32, resolution: u32) -> i32);
+
+/// Windows' MOUSEMOVEPOINT.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MouseMovePoint {
+    x: i32,
+    y: i32,
+    time: u32,
+    extra: usize,
+}
+
+/// The pointer's last reports up to its place `now`, newest first: the time of each
+/// (`GetTickCount` milliseconds) and where it was. Windows keeps 64 of them, for every
+/// program, and hands them out from a report it is given the place of. For a pointer that
+/// reports whole-screen places (a remote session, a tablet, injected input) the report often
+/// lies one pixel right of or below where the cursor is, since Windows rounds the two
+/// differently (84 of 120 places in a test), so the places around `now` are asked for too and
+/// the newest report among them leads. Also returns how far from `now` that report lies;
+/// empty when none is found.
+pub fn pointer_history(now: POINT) -> (Vec<(u32, POINT)>, (i32, i32)) {
+    let ticks = tick_count();
+    let mut best: Option<(u32, [MouseMovePoint; 64], usize, (i32, i32))> = None;
+    for dy in [0, 1, -1] {
+        for dx in [0, 1, -1] {
+            // Windows compares the low 16 bits, and gives places left of or above the main
+            // screen back as numbers over 32767.
+            let ask = MouseMovePoint {
+                x: (now.x + dx) & 0xFFFF,
+                y: (now.y + dy) & 0xFFFF,
+                ..Default::default()
+            };
+            let mut buf = [MouseMovePoint::default(); 64];
+            // SAFETY: in- and out-pointers to locals of the sizes given; 1 =
+            // GMMP_USE_DISPLAY_POINTS.
+            let n = unsafe {
+                GetMouseMovePointsEx(
+                    std::mem::size_of::<MouseMovePoint>() as u32,
+                    &ask,
+                    buf.as_mut_ptr(),
+                    buf.len() as i32,
+                    1,
+                )
+            };
+            if n <= 0 {
+                continue;
+            }
+            let age = ticks.wrapping_sub(buf[0].time);
+            if best.as_ref().is_none_or(|b| age < b.0) {
+                best = Some((age, buf, n as usize, (dx, dy)));
+            }
+        }
+    }
+    let Some((_, buf, n, beside)) = best else {
+        return (Vec::new(), (0, 0));
+    };
+    let signed = |v: i32| if v > 32767 { v - 65536 } else { v };
+    let reports = buf[..n]
+        .iter()
+        .map(|p| {
+            (
+                p.time,
+                POINT {
+                    x: signed(p.x),
+                    y: signed(p.y),
+                },
+            )
+        })
+        .collect();
+    (reports, beside)
+}
+
+/// The time the pointer's reports carry (`GetTickCount`), now.
+pub fn tick_count() -> u32 {
+    // SAFETY: no arguments.
+    unsafe { GetTickCount64() as u32 }
+}
+
+/// Screen-space cursor position.
+pub fn cursor_pos() -> POINT {
+    let mut pt = POINT::default();
+    // SAFETY: out-pointer to a local.
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    pt
+}
+
+/// Converts a screen point to client coordinates of `hwnd`.
+pub fn screen_to_client(hwnd: HWND, mut pt: POINT) -> POINT {
+    // SAFETY: valid HWND, in/out pointer to a local.
+    unsafe {
+        let _ = ScreenToClient(hwnd, &mut pt);
+    }
+    pt
+}
+
+/// Converts a captured mouse message's client point back to screen coordinates.
+pub fn client_to_screen(hwnd: HWND, mut pt: POINT) -> POINT {
+    // SAFETY: valid HWND, in/out pointer to a local.
+    unsafe {
+        let _ = ClientToScreen(hwnd, &mut pt);
+    }
+    pt
+}
+
+/// Default `DefWindowProcW` dispatch for use inside handlers that want to pre/post-process.
+pub fn def_window_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> isize {
+    // SAFETY: forwarding a message we are already processing.
+    unsafe { DefWindowProcW(hwnd, msg, WPARAM(wparam), LPARAM(lparam)).0 }
+}
+
+thread_local! {
+    static QUEUE_IDLE: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `hook` runs on this thread each time [`run_message_loop`] finds its queue empty, before
+/// it waits for the next message. Must be cheap.
+pub fn set_queue_idle_hook(hook: impl Fn() + 'static) {
+    QUEUE_IDLE.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+}
+
+/// Whether the message being handled came from [`run_message_loop`] itself, not from a loop
+/// that runs inside another message (a popup menu, a drag).
+pub fn outermost_message() -> bool {
+    MESSAGE_DEPTH.with(|d| d.get()) == 1
+}
+
+/// Runs the thread's message loop until `WM_QUIT`.
+pub fn run_message_loop() -> i32 {
+    /// `PeekMessageW`: take the message out of the queue.
+    const PM_REMOVE: u32 = 1;
+    // SAFETY: standard message pump.
+    unsafe {
+        let mut msg = MSG::default();
+        loop {
+            if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                // Nothing waits, the messages of low priority that Windows makes up included.
+                QUEUE_IDLE.with(|h| {
+                    if let Some(hook) = h.borrow().as_ref() {
+                        hook();
+                    }
+                });
+                if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    break;
+                }
+            } else if msg.message == WM_QUIT as u32 {
+                break;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        msg.wParam.0 as i32
+    }
+}
+
+/// Whether the session is signing out or shutting down (`SM_SHUTTINGDOWN`).
+pub fn session_ending() -> bool {
+    // SAFETY: plain FFI call.
+    unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
+}
+
+pub fn post_quit(code: i32) {
+    QUIT_POSTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: plain FFI call.
+    unsafe { PostQuitMessage(code) };
+}
+
+thread_local! {
+    /// How many window messages are being handled inside one another on this thread.
+    static MESSAGE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // SAFETY: GWLP_USERDATA holds either null or a `Box<State>` we installed. The handler is
+    // an `Rc<dyn Fn>` cloned before the call, so re-entrant messages (and even destruction of
+    // the window inside the handler) cannot invalidate the closure while it runs.
+    unsafe {
+        let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
+        let mut handled = None;
+
+        // Our code runs with exceptions masked, whatever a menu extension left (crate::fpu).
+        crate::fpu::restore("window message");
+        // A row of the fence menu or the tray menu, drawn in Windows 11's look.
+        if let Some(result) = crate::menu_w11::owner_draw(msg, lparam.0) {
+            return LRESULT(result);
+        }
+        // The popup menu this window owns has drawn itself and waits for the user.
+        const WM_ENTERIDLE: u32 = 0x0121;
+        const MSGF_MENU: usize = 2;
+        if msg == WM_ENTERIDLE && wparam.0 == MSGF_MENU {
+            crate::tray::menu_idle();
+        }
+        // A shell context menu being tracked on this thread gets first pick of menu messages.
+        let forwarded = crate::shell_menu::forward_menu_message(msg, wparam.0, lparam.0);
+        if forwarded.is_some() {
+            // The menu's handlers ran: the loop of TrackPopupMenuEx may return to our code next.
+            crate::fpu::restore("menu message");
+        }
+        // A letter that is no entry's access key in the open menu, and that Windows' part did
+        // not take either: one of our own entries may answer to it (`PopupMenu::key`).
+        const WM_MENUCHAR: u32 = 0x0120;
+        if msg == WM_MENUCHAR
+            && forwarded.is_none_or(|r| (r >> 16) & 0xFFFF == 0)
+            && let Some(result) = crate::tray::menu_char(wparam.0, lparam.0)
+        {
+            return LRESULT(result);
+        }
+        if let Some(result) = forwarded {
+            return LRESULT(result);
+        }
+
+        if !state.is_null() {
+            let handler = (*state).handler.clone();
+            // How long the outermost message kept the thread: what a user waits for.
+            let depth = MESSAGE_DEPTH.with(|d| d.replace(d.get() + 1));
+            let started = std::time::Instant::now();
+            handled = handler(hwnd, msg, wparam.0, lparam.0);
+            MESSAGE_DEPTH.with(|d| d.set(depth));
+            let spent = started.elapsed();
+            if depth == 0 {
+                crate::busy::note_message(msg, wparam.0, spent);
+            }
+            if depth == 0 && spent >= std::time::Duration::from_millis(4) {
+                tracing::debug!(
+                    ms = (spent.as_secs_f64() * 10000.0).round() / 10.0,
+                    msg = format_args!("{msg:#06x}"),
+                    "slow message"
+                );
+            }
+        }
+
+        if msg == WM_NCDESTROY as u32 {
+            let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
+            if !state.is_null() {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(state));
+            }
+        }
+
+        match handled {
+            Some(result) => LRESULT(result),
+            None => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
+
+/// A 1x1 layered popup that the mouse passes through and that never takes focus: the base of
+/// the drop preview, the marquee, the drag guides and the fence shadows.
+pub fn create_click_through(class: &WindowClass, title: &str) -> Result<Window> {
+    let handler: MessageHandler = Box::new(|_hwnd, message, _wparam, _lparam| match message {
+        crate::msg::WM_MOUSEACTIVATE => Some(crate::msg::MA_NOACTIVATE),
+        crate::msg::WM_NCHITTEST => Some(crate::msg::HTTRANSPARENT),
+        crate::msg::WM_DESTROY => Some(0),
+        _ => None,
+    });
+    WindowBuilder::new(class)
+        .title(title)
+        .style(style::POPUP)
+        .ex_style(
+            style::EX_LAYERED | style::EX_TRANSPARENT | style::EX_NOACTIVATE | style::EX_TOOLWINDOW,
+        )
+        .bounds(0, 0, 1, 1)
+        .create(handler)
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    #[test]
+    fn custom_frame_has_no_native_inset_before_its_first_paint() -> Result<()> {
+        let class = WindowClass::register("PecoFence.Test.CustomFrame", ClassOptions::default())?;
+        let window = WindowBuilder::new(&class)
+            .style(style::POPUP | style::THICKFRAME)
+            .ex_style(style::EX_NOREDIRECTIONBITMAP | style::EX_TOOLWINDOW)
+            .bounds(100, 100, 272, 282)
+            .create(Box::new(|_, message, _, _| {
+                (message == WM_NCCALCSIZE as u32).then_some(0)
+            }))?;
+        let before = window.client_size();
+        window.recalculate_frame()?;
+        println!(
+            "native frame: before={before:?}, after={:?}",
+            window.client_size()
+        );
+        assert_eq!(window.client_size(), (272, 282));
+        for height in [72, 74, 80, 94, 96, 112, 178, 248, 282, 120, 72] {
+            window.set_bounds(100, 100, 272, height)?;
+            assert_eq!(window.client_size(), (272, height), "height={height}");
+            let origin = screen_to_client(window.hwnd(), POINT { x: 100, y: 100 });
+            assert_eq!((origin.x, origin.y), (0, 0), "client origin moved");
+        }
+        Ok(())
+    }
+}

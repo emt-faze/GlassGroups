@@ -1,0 +1,774 @@
+//! Desktop shell window discovery and z-order anchoring (plan §5.1 / §5.2).
+//!
+//! Two separate decisions, per the review:
+//! * **OS generation** — detected once by capability, never by window shape.
+//! * **Icon host** — the top-level window that owns `SHELLDLL_DefView`; re-resolved on every
+//!   anchor / show-desktop check because Explorer restructures it at runtime on ≤23H2.
+
+use crate::bindings::*;
+use crate::wide::{from_wide, to_wide};
+use windows_core::{PCSTR, PCWSTR, PWSTR, Result};
+
+pub use crate::bindings::HWND as RawHwnd;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Generation {
+    /// Windows 11 24H2+ : `SHELLDLL_DefView` lives permanently under `Progman`.
+    Modern,
+    /// ≤ 23H2 : Explorer moves DefView into a top-level `WorkerW` when the desktop is raised.
+    Legacy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostKind {
+    /// 24H2+: host is Progman (always).
+    Progman,
+    /// Legacy, right after logon: DefView still under Progman; expect a WorkerW takeover later.
+    ProgmanNotYetRaised,
+    /// Legacy, raised: a top-level WorkerW contains DefView.
+    WorkerW,
+    /// Fallback: root ancestor of the FolderView list view.
+    ListViewRoot,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IconHost {
+    pub host: HWND,
+    pub def_view: HWND,
+    pub kind: HostKind,
+}
+
+/// Windows build number via `RtlGetVersion` (not subject to manifest lies).
+pub fn os_build() -> u32 {
+    let mut info = OSVERSIONINFOW {
+        dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: out-pointer to a properly sized local.
+    unsafe {
+        let _ = RtlGetVersion(&mut info);
+    }
+    info.dwBuildNumber
+}
+
+pub fn shell_window() -> HWND {
+    // SAFETY: plain FFI call.
+    unsafe { GetShellWindow() }
+}
+
+pub fn class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    // SAFETY: buffer length is passed; result is NUL-terminated within it.
+    let len = unsafe { GetClassNameW(hwnd, PWSTR(buf.as_mut_ptr()), buf.len() as i32) };
+    from_wide(&buf[..len.max(0) as usize])
+}
+
+pub fn window_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    // SAFETY: out-pointer to a local.
+    unsafe {
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid
+}
+
+/// The thread a window belongs to (0 when the window is gone).
+pub fn window_thread(hwnd: HWND) -> u32 {
+    // SAFETY: plain FFI call.
+    unsafe { GetWindowThreadProcessId(hwnd, None) }
+}
+
+pub fn style(hwnd: HWND) -> u32 {
+    // SAFETY: plain FFI call.
+    unsafe { GetWindowLongW(hwnd, GWL_STYLE) as u32 }
+}
+
+pub fn ex_style(hwnd: HWND) -> u32 {
+    // SAFETY: plain FFI call.
+    unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 }
+}
+
+/// Sets a window's extended style (`GWL_EXSTYLE`), also of another process's window.
+pub fn set_ex_style(hwnd: HWND, ex: u32) {
+    // SAFETY: plain FFI call on a window handle.
+    unsafe {
+        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
+    }
+}
+
+/// The window that owns `hwnd` (null for a window without an owner).
+pub fn owner_window(hwnd: HWND) -> HWND {
+    /// `GW_OWNER`.
+    const OWNER: u32 = 4;
+    // SAFETY: plain FFI call.
+    unsafe { GetWindow(hwnd, OWNER) }
+}
+
+/// Whether `hwnd` takes input (a window that a modal dialog of its program holds does not).
+pub fn is_enabled(hwnd: HWND) -> bool {
+    // SAFETY: plain FFI call.
+    unsafe { IsWindowEnabled(hwnd).as_bool() }
+}
+
+pub fn is_visible(hwnd: HWND) -> bool {
+    // SAFETY: plain FFI call.
+    unsafe { IsWindowVisible(hwnd).as_bool() }
+}
+
+pub fn is_iconic(hwnd: HWND) -> bool {
+    // SAFETY: plain FFI call.
+    unsafe { IsIconic(hwnd).as_bool() }
+}
+
+/// True while `hwnd` still identifies a live window.
+pub fn is_window(hwnd: HWND) -> bool {
+    // SAFETY: plain FFI call; IsWindow tolerates stale handles.
+    unsafe { IsWindow(Some(hwnd)).as_bool() }
+}
+
+pub fn root_ancestor(hwnd: HWND) -> HWND {
+    // SAFETY: plain FFI call.
+    unsafe { GetAncestor(hwnd, GA_ROOT as u32) }
+}
+
+/// A full-screen program (a game, a video, a presentation) is in front, as the shell decides
+/// it for its notifications. A maximized window is not full screen.
+pub fn fullscreen_app_in_front() -> bool {
+    // SAFETY: plain FFI call with no arguments.
+    match unsafe { SHQueryUserNotificationState() } {
+        Ok(state) => matches!(
+            state,
+            QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE
+        ),
+        Err(_) => false,
+    }
+}
+
+pub fn foreground_window() -> HWND {
+    // SAFETY: plain FFI call.
+    unsafe { GetForegroundWindow() }
+}
+
+pub fn window_from_point(x: i32, y: i32) -> HWND {
+    // SAFETY: plain FFI call.
+    unsafe { WindowFromPoint(POINT { x, y }) }
+}
+
+/// Detects the desktop window generation by capability (Lively + Rainmeter probes).
+pub fn detect_generation() -> Generation {
+    let shell = shell_window();
+    let noredir = !shell.0.is_null() && (ex_style(shell) & WS_EX_NOREDIRECTIONBITMAP as u32) != 0;
+    // SAFETY: querying an export by name; both handles are process-lifetime.
+    let topology_export = unsafe {
+        let user32 = GetModuleHandleW(PCWSTR(to_wide("user32.dll").as_ptr()));
+        !user32.0.is_null()
+            && GetProcAddress(
+                user32,
+                PCSTR(c"GetCurrentMonitorTopologyId".as_ptr().cast()),
+            )
+            .is_some()
+    };
+    if noredir != topology_export {
+        tracing::warn!(
+            noredir,
+            topology_export,
+            "generation probes disagree; taking OR"
+        );
+    }
+    if noredir || topology_export {
+        Generation::Modern
+    } else {
+        Generation::Legacy
+    }
+}
+
+fn find_child(parent: HWND, class: &str) -> HWND {
+    let class = to_wide(class);
+    // SAFETY: strings outlive the call.
+    unsafe { FindWindowExW(Some(parent), None, PCWSTR(class.as_ptr()), PCWSTR::null()) }
+}
+
+/// The top-level windows of `class`, in z-order (top to bottom): what filtering
+/// `top_level_windows` by `class_name` gives, without a class lookup per window.
+pub fn windows_of_class(class: &str) -> Vec<HWND> {
+    let class = to_wide(class);
+    let mut out = Vec::new();
+    let mut prev: Option<HWND> = None;
+    loop {
+        // SAFETY: plain FFI enumeration; the string outlives the call.
+        let next = unsafe { FindWindowExW(None, prev, PCWSTR(class.as_ptr()), PCWSTR::null()) };
+        if next.0.is_null() {
+            break;
+        }
+        out.push(next);
+        prev = Some(next);
+    }
+    out
+}
+
+/// The rectangles of other programs' windows that lie above every window of `fences` in the
+/// z-order: visible, not minimised, not cloaked, not click-through. A window among them that
+/// covers a monitor hides the fences there, whichever window has the foreground. During a
+/// Peek, and while Windows shows the desktop, the fences are above the other windows and the
+/// list is empty.
+pub fn windows_above(fences: &[HWND]) -> Vec<RECT> {
+    let own = std::process::id();
+    top_level_windows()
+        .into_iter()
+        .take_while(|hwnd| !fences.contains(hwnd))
+        .filter(|&hwnd| {
+            is_visible(hwnd)
+                && !is_iconic(hwnd)
+                && !is_cloaked(hwnd)
+                && window_pid(hwnd) != own
+                && ex_style(hwnd) & WS_EX_TRANSPARENT as u32 == 0
+        })
+        .map(crate::window::window_rect)
+        .collect()
+}
+
+/// True when this process shows a dialog box (`#32770`) that another thread than the calling
+/// one made: a box Windows put up for an open that runs on a thread of its own (a shortcut
+/// whose target is gone, a program that cannot be found). Windows makes such a box on a
+/// thread of its choice, not always the one that asked.
+pub fn box_of_another_thread_shows() -> bool {
+    // SAFETY: plain FFI calls; a window handle that is gone by now answers no.
+    let (process, thread) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
+    top_level_windows().into_iter().any(|h| {
+        let mut pid = 0u32;
+        // SAFETY: as above; `pid` is a local out value.
+        let owner = unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+        pid == process
+            && owner != thread
+            // SAFETY: as above.
+            && unsafe { IsWindowVisible(h).as_bool() }
+            && class_name(h) == "#32770"
+    })
+}
+
+/// Enumerates top-level windows in z-order (top to bottom).
+pub fn top_level_windows() -> Vec<HWND> {
+    let mut out: Vec<HWND> = Vec::new();
+    // SAFETY: the callback only runs during this call with a pointer to `out`.
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut out as *mut Vec<HWND> as isize));
+    }
+    out
+}
+
+unsafe extern "system" fn enum_proc(hwnd: HWND, data: LPARAM) -> windows_core::BOOL {
+    // SAFETY: `data` is the Vec pointer from `top_level_windows`.
+    unsafe { (*(data.0 as *mut Vec<HWND>)).push(hwnd) };
+    windows_core::BOOL(1)
+}
+
+/// Resolves the current desktop icon host. Never cache the result across events.
+pub fn resolve_icon_host(generation: Generation) -> Option<IconHost> {
+    let progman = shell_window();
+    if progman.0.is_null() || class_name(progman) != "Progman" {
+        return None;
+    }
+    let def_view_under_progman = find_child(progman, "SHELLDLL_DefView");
+
+    if generation == Generation::Modern {
+        // 24H2+: DefView may be absent for a moment during Explorer restart; still anchor to
+        // Progman.
+        return Some(IconHost {
+            host: progman,
+            def_view: def_view_under_progman,
+            kind: HostKind::Progman,
+        });
+    }
+
+    if !def_view_under_progman.0.is_null() {
+        return Some(IconHost {
+            host: progman,
+            def_view: def_view_under_progman,
+            kind: HostKind::ProgmanNotYetRaised,
+        });
+    }
+
+    let explorer_pid = window_pid(progman);
+    for hwnd in top_level_windows() {
+        if class_name(hwnd) != "WorkerW" || window_pid(hwnd) != explorer_pid {
+            continue;
+        }
+        let def_view = find_child(hwnd, "SHELLDLL_DefView");
+        if !def_view.0.is_null() {
+            return Some(IconHost {
+                host: hwnd,
+                def_view,
+                kind: HostKind::WorkerW,
+            });
+        }
+    }
+
+    // Last resort: locate the FolderView list view anywhere and take its root.
+    let list_view = {
+        let class = to_wide("SysListView32");
+        let title = to_wide("FolderView");
+        // SAFETY: strings outlive the call.
+        unsafe { FindWindowExW(None, None, PCWSTR(class.as_ptr()), PCWSTR(title.as_ptr())) }
+    };
+    if !list_view.0.is_null() {
+        let root = root_ancestor(list_view);
+        return Some(IconHost {
+            host: root,
+            def_view: find_child(root, "SHELLDLL_DefView"),
+            kind: HostKind::ListViewRoot,
+        });
+    }
+    None
+}
+
+const ANCHOR_FLAGS: u32 = (SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER) as u32;
+
+/// A foreign window that can actually occlude the desktop. Minimized terminal
+/// windows and zero-sized pseudo-console hosts may keep WS_VISIBLE set.
+pub fn has_visible_surface(hwnd: HWND) -> bool {
+    if !is_visible(hwnd) || is_iconic(hwnd) || is_cloaked(hwnd) {
+        return false;
+    }
+    let mut rect = RECT::default();
+    // SAFETY: caller-supplied HWND and a local, correctly sized output rectangle.
+    (unsafe { GetWindowRect(hwnd, &mut rect).as_bool() })
+        && rect.right > rect.left
+        && rect.bottom > rect.top
+}
+
+/// `HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED)`: what `SetWindowPos` reports when UIPI refuses it.
+const E_ACCESS_DENIED: windows_core::HRESULT = windows_core::HRESULT(0x8007_0005_u32 as i32);
+
+/// Inserts `hwnd` directly above `host` in the z-order: below the lowest window above `host`
+/// that paints a surface, or at the top of the normal band when there is none (HWND_BOTTOM
+/// would put `hwnd` under a raised `host`) or when that window is topmost while `host` is not:
+/// with no app window open it is the taskbar, and a window inserted after a topmost one becomes
+/// topmost itself. A topmost `host` (a fence during Peek) keeps `hwnd` right above it.
+///
+/// Placing a window below one of an elevated process (an app run as administrator, lowest
+/// above the desktop) is refused by UIPI, which would leave `hwnd` wherever it is — over every
+/// app. When `host` is the bottom-most window (Progman on current Windows), `hwnd` then goes to
+/// the bottom and `host` back under it, which references no foreign window; `hwnd` spends well
+/// under a millisecond behind the desktop. Above a host with windows under it (the WorkerW of
+/// Windows 10), `hwnd` goes directly above the elevated window instead: other apps stay above.
+/// Returns that window then, `None` when `hwnd` is directly above `host`.
+pub fn insert_above(hwnd: HWND, host: HWND) -> Result<Option<HWND>> {
+    // SAFETY: plain FFI calls on caller-supplied handles.
+    unsafe {
+        let above = surface_window_above(host, hwnd);
+        if above == hwnd {
+            return Ok(None);
+        }
+        // A topmost `hwnd` (show desktop just ended) leaves the topmost band in this one move:
+        // placed after a normal window it becomes a normal window; at the top of the normal
+        // band only HWND_NOTOPMOST takes it there (HWND_TOP keeps it topmost).
+        let insert_after = if above.0.is_null() || (is_topmost(above) && !is_topmost(host)) {
+            if is_topmost(hwnd) && !is_topmost(host) {
+                HWND_NOTOPMOST
+            } else {
+                HWND_TOP
+            }
+        } else {
+            above
+        };
+        match SetWindowPos(hwnd, Some(insert_after), 0, 0, 0, 0, ANCHOR_FLAGS).ok() {
+            Err(e)
+                if e.code() == E_ACCESS_DENIED
+                    && GetWindow(host, GW_HWNDNEXT as u32).0.is_null() =>
+            {
+                tracing::debug!(
+                    ?above,
+                    "placement under an elevated window refused; anchoring from the bottom"
+                );
+                SetWindowPos(hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0, ANCHOR_FLAGS).ok()?;
+                // Posted to Explorer's thread: a busy desktop would hold this one (and every
+                // fence) until it answers. `hwnd` waits behind the desktop meanwhile.
+                SetWindowPos(
+                    host,
+                    Some(HWND_BOTTOM),
+                    0,
+                    0,
+                    0,
+                    0,
+                    ANCHOR_FLAGS | SWP_ASYNCWINDOWPOS as u32,
+                )
+                .ok()?;
+                Ok(None)
+            }
+            Err(e) if e.code() == E_ACCESS_DENIED => {
+                tracing::debug!(
+                    ?above,
+                    "placement under an elevated window refused; placing above it"
+                );
+                place_above_refused(hwnd, above, is_topmost(host))?;
+                Ok(Some(above))
+            }
+            placed => placed.map(|()| None),
+        }
+    }
+}
+
+/// Puts `hwnd` directly above `refused`, a window UIPI does not let us place a window under:
+/// below the first window above it we may reference, or at the top of the normal band when the
+/// walk reaches a topmost window (unless `topmost` is asked for) or the top of the z-order.
+fn place_above_refused(hwnd: HWND, refused: HWND, topmost: bool) -> Result<()> {
+    // SAFETY: plain FFI calls on caller-supplied handles.
+    unsafe {
+        let mut next = GetWindow(refused, GW_HWNDPREV as u32);
+        loop {
+            if next == hwnd {
+                return Ok(());
+            }
+            if next.0.is_null() || (is_topmost(next) && !topmost) {
+                return SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, ANCHOR_FLAGS).ok();
+            }
+            match SetWindowPos(hwnd, Some(next), 0, 0, 0, 0, ANCHOR_FLAGS).ok() {
+                Err(e) if e.code() == E_ACCESS_DENIED => next = GetWindow(next, GW_HWNDPREV as u32),
+                placed => return placed,
+            }
+        }
+    }
+}
+
+/// The lowest window above `host` that paints a surface, which `insert_above` places `hwnd`
+/// under; `hwnd` itself when it comes first, a null HWND when there is none.
+pub fn surface_window_above(host: HWND, hwnd: HWND) -> HWND {
+    // SAFETY: plain FFI calls on caller-supplied handles.
+    unsafe {
+        let mut above = GetWindow(host, GW_HWNDPREV as u32);
+        // Nonvisual windows can sit directly above Progman. A minimized elevated
+        // terminal may reject relative placement even though it paints no surface.
+        while !above.0.is_null() && above != hwnd && !has_visible_surface(above) {
+            above = GetWindow(above, GW_HWNDPREV as u32);
+        }
+        above
+    }
+}
+
+/// The window directly above `hwnd` in the z-order (null HWND if none).
+pub fn window_above(hwnd: HWND) -> HWND {
+    // SAFETY: plain FFI call.
+    unsafe { GetWindow(hwnd, GW_HWNDPREV as u32) }
+}
+
+/// Inserts `hwnd` directly below `reference` in the z-order.
+pub fn insert_after(hwnd: HWND, reference: HWND) -> Result<()> {
+    // SAFETY: plain FFI call.
+    unsafe { SetWindowPos(hwnd, Some(reference), 0, 0, 0, 0, ANCHOR_FLAGS).ok() }
+}
+
+pub fn is_topmost(hwnd: HWND) -> bool {
+    ex_style(hwnd) & WS_EX_TOPMOST as u32 != 0
+}
+
+/// Moves `hwnd` into (or out of) the topmost band without activating it.
+pub fn set_topmost(hwnd: HWND, on: bool) -> Result<()> {
+    let after = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    // SAFETY: plain FFI call.
+    unsafe { SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, ANCHOR_FLAGS).ok() }
+}
+
+/// Raises `hwnd` to the top of whichever band (topmost / normal) it is in.
+pub fn raise_in_band(hwnd: HWND) -> Result<()> {
+    // SAFETY: plain FFI call.
+    unsafe { SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, ANCHOR_FLAGS).ok() }
+}
+
+/// Pushes `hwnd` to the bottom of the non-topmost band.
+pub fn send_to_bottom(hwnd: HWND) -> Result<()> {
+    // SAFETY: plain FFI call.
+    unsafe { SetWindowPos(hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0, ANCHOR_FLAGS).ok() }
+}
+
+/// True when a window of class `class` exists *below* `host` in the z-order — i.e. Explorer
+/// has raised the desktop above our (normally just-above-host) windows.
+pub fn is_below(host: HWND, class: &str) -> bool {
+    let class = to_wide(class);
+    // SAFETY: strings outlive the call.
+    let found = unsafe { FindWindowExW(None, Some(host), PCWSTR(class.as_ptr()), PCWSTR::null()) };
+    !found.0.is_null()
+}
+
+pub fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    // SAFETY: out-pointer sized for a DWORD.
+    unsafe {
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED as u32,
+            (&mut cloaked as *mut u32).cast(),
+            size_of::<u32>() as u32,
+        );
+    }
+    cloaked != 0
+}
+
+/// `DWMWA_EXTENDED_FRAME_BOUNDS` (not in the generated bindings).
+const EXTENDED_FRAME_BOUNDS: u32 = 9;
+
+/// The rectangle a window is drawn in: `GetWindowRect` of a resizable window also holds its
+/// invisible resize borders. `None` when DWM does not answer (a window that is gone).
+pub fn frame_rect(hwnd: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    // SAFETY: out-pointer sized for a RECT.
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            EXTENDED_FRAME_BOUNDS,
+            (&mut rect as *mut RECT).cast(),
+            size_of::<RECT>() as u32,
+        )
+        .ok()
+        .ok()?;
+    }
+    Some(rect)
+}
+
+pub fn set_cloak(hwnd: HWND, cloak: bool) -> Result<()> {
+    let value: i32 = cloak as i32;
+    // SAFETY: value outlives the call.
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK as u32,
+            (&value as *const i32).cast(),
+            size_of::<i32>() as u32,
+        )
+        .ok()
+    }
+}
+
+pub fn hide_window(hwnd: HWND) {
+    // SAFETY: plain FFI call.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+pub fn show_no_activate(hwnd: HWND) {
+    // SAFETY: plain FFI call.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+}
+
+/// Registers (or looks up) the `TaskbarCreated` broadcast message id.
+pub fn taskbar_created_message() -> u32 {
+    let name = to_wide("TaskbarCreated");
+    // SAFETY: string outlives the call.
+    unsafe { RegisterWindowMessageW(PCWSTR(name.as_ptr())) }
+}
+
+/// Taps the unassigned virtual key 0xE8 while Alt is held, so that releasing Alt is not a lone
+/// Alt press for the foreground window (which would open its menu bar). AutoHotkey's
+/// `#MenuMaskKey` does the same.
+pub fn mask_alt_release() {
+    const VK_UNASSIGNED: u8 = 0xE8;
+    // SAFETY: plain FFI calls; synthesizes keyboard input for the current session.
+    unsafe {
+        keybd_event(VK_UNASSIGNED, 0, 0, 0);
+        keybd_event(VK_UNASSIGNED, 0, KEYEVENTF_KEYUP as u32, 0);
+    }
+}
+
+/// Explorer's desktop windows from the top of the z-order down, for the log: every visible
+/// top-level `Progman` / `WorkerW` of the shell's process as `Class#handle`, with `(icons)` on
+/// the one that holds the icon view and `+N` for N visible windows of other programs directly
+/// inside it (a live wallpaper's player). Windows 10 and Windows 11 up to 23H2 make and destroy
+/// the `WorkerW` ones when the desktop is raised or lowered and when the wallpaper layer is
+/// split off: a log without them could not tell which window a wallpaper that went black for a
+/// moment (#187) belonged to. Class names, handles and counts only.
+pub fn describe_desktop_windows() -> String {
+    let explorer = window_pid(shell_window());
+    let mut out = String::new();
+    for hwnd in top_level_windows() {
+        if explorer == 0 || !is_visible(hwnd) || window_pid(hwnd) != explorer {
+            continue;
+        }
+        let class = class_name(hwnd);
+        if class != "Progman" && class != "WorkerW" {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&format!("{class}#{:x}", hwnd.0 as usize));
+        if !find_child(hwnd, "SHELLDLL_DefView").0.is_null() {
+            out.push_str("(icons)");
+        }
+        let mut foreign = 0;
+        // SAFETY: plain FFI enumeration of the window's direct children.
+        let mut child = unsafe { FindWindowExW(Some(hwnd), None, PCWSTR::null(), PCWSTR::null()) };
+        while !child.0.is_null() {
+            if is_visible(child) && window_pid(child) != explorer {
+                foreign += 1;
+            }
+            // SAFETY: as above, from the child found last.
+            child =
+                unsafe { FindWindowExW(Some(hwnd), Some(child), PCWSTR::null(), PCWSTR::null()) };
+        }
+        if foreign > 0 {
+            out.push_str(&format!("+{foreign}"));
+        }
+    }
+    out
+}
+
+/// Whether Explorer shows its wallpaper layer: a visible top-level `WorkerW` of the shell's
+/// process that does not hold the icon view. Windows 10 and Windows 11 up to 23H2 draw the
+/// wallpaper there once the icon view has left `Progman` for a `WorkerW` of its own.
+pub fn wallpaper_layer_shows() -> bool {
+    let explorer = window_pid(shell_window());
+    explorer != 0
+        && windows_of_class("WorkerW").into_iter().any(|hwnd| {
+            is_visible(hwnd)
+                && window_pid(hwnd) == explorer
+                && find_child(hwnd, "SHELLDLL_DefView").0.is_null()
+        })
+}
+
+/// Asks Explorer to show its wallpaper layer: message 0x052C to `Progman` with 0xD and 1, as
+/// live wallpaper players send it. Posted, so an Explorer that is busy does not hold the
+/// caller. False when there is no `Progman` or the message could not be posted.
+pub fn ask_for_wallpaper_layer() -> bool {
+    const SPLIT_OFF_WALLPAPER: u32 = 0x052C;
+    let progman = shell_window();
+    if progman.0.is_null() || class_name(progman) != "Progman" {
+        return false;
+    }
+    // SAFETY: plain FFI call on Explorer's window.
+    unsafe { PostMessageW(Some(progman), SPLIT_OFF_WALLPAPER, WPARAM(0xD), LPARAM(1)).as_bool() }
+}
+
+/// Whether `hwnd` is maximized.
+pub fn is_zoomed(hwnd: HWND) -> bool {
+    windows_core::link!("user32.dll" "system" fn IsZoomed(hwnd: HWND) -> windows_core::BOOL);
+    // SAFETY: plain FFI call; tolerates stale handles.
+    unsafe { IsZoomed(hwnd).as_bool() }
+}
+
+/// Human-readable z-order dump around the fences, for spike logs.
+pub fn describe_zorder(interesting: &[HWND], all_visible: bool) -> String {
+    let mut lines = Vec::new();
+    for (i, h) in top_level_windows().into_iter().enumerate() {
+        let cls = class_name(h);
+        let tagged = interesting.contains(&h);
+        let is_shell = cls == "Progman" || (cls == "WorkerW" && is_visible(h));
+        if tagged || is_shell || (all_visible && is_visible(h) && !is_cloaked(h)) {
+            lines.push(format!(
+                "{i:4} {:>18} {:#x} vis={} cloak={} iconic={}{}",
+                cls,
+                h.0 as usize,
+                is_visible(h) as u8,
+                is_cloaked(h) as u8,
+                is_iconic(h) as u8,
+                if tagged { "  <== ours" } else { "" }
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod anchor_tests {
+    use super::*;
+    use crate::window::{ClassOptions, WindowBuilder, WindowClass, ZOrder, style, swp};
+
+    #[test]
+    fn desktop_placement_skips_hidden_popups() -> Result<()> {
+        let class = WindowClass::register("PecoFence.Test.VisibleAnchor", ClassOptions::default())?;
+        let make = || {
+            WindowBuilder::new(&class)
+                .style(style::POPUP)
+                .ex_style(style::EX_TOOLWINDOW | style::EX_NOACTIVATE)
+                .bounds(-32000, -32000, 1, 1)
+                .create(Box::new(|_, _, _, _| None))
+        };
+        let host = make()?;
+        let reference = make()?;
+        let hidden_popup = make()?;
+        let target = make()?;
+        host.show_no_activate();
+        reference.show_no_activate();
+        target.show_no_activate();
+        hidden_popup.set_bounds_z(
+            0,
+            0,
+            0,
+            0,
+            ZOrder::After(reference.hwnd()),
+            swp::NOMOVE | swp::NOSIZE,
+        )?;
+        host.set_bounds_z(
+            0,
+            0,
+            0,
+            0,
+            ZOrder::After(hidden_popup.hwnd()),
+            swp::NOMOVE | swp::NOSIZE,
+        )?;
+        assert_eq!(window_above(host.hwnd()), hidden_popup.hwnd());
+        insert_above(target.hwnd(), host.hwnd())?;
+        assert_eq!(window_above(target.hwnd()), reference.hwnd());
+        // Already in the correct visible position: do not try inserting after itself.
+        insert_above(target.hwnd(), host.hwnd())?;
+        assert_eq!(window_above(target.hwnd()), reference.hwnd());
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_placement_skips_empty_minimized_and_cloaked_windows() -> Result<()> {
+        let class =
+            WindowClass::register("PecoFence.Test.NonvisualAnchor", ClassOptions::default())?;
+        let make = || {
+            WindowBuilder::new(&class)
+                .style(style::POPUP)
+                .ex_style(style::EX_TOOLWINDOW | style::EX_NOACTIVATE)
+                .bounds(-32000, -32000, 1, 1)
+                .create(Box::new(|_, _, _, _| None))
+        };
+        for mode in ["empty", "minimized", "cloaked"] {
+            let host = make()?;
+            let reference = make()?;
+            let phantom = make()?;
+            let target = make()?;
+            for w in [&host, &reference, &phantom, &target] {
+                w.show_no_activate();
+            }
+            match mode {
+                "empty" => phantom.set_bounds(-32000, -32000, 0, 0)?,
+                "minimized" => {
+                    // SAFETY: our own off-screen fixture, without activation.
+                    unsafe {
+                        windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
+                            phantom.hwnd().0,
+                            windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE,
+                        );
+                    }
+                }
+                "cloaked" => set_cloak(phantom.hwnd(), true)?,
+                _ => unreachable!(),
+            }
+            assert!(!has_visible_surface(phantom.hwnd()), "{mode}");
+            phantom.set_bounds_z(
+                0,
+                0,
+                0,
+                0,
+                ZOrder::After(reference.hwnd()),
+                swp::NOMOVE | swp::NOSIZE,
+            )?;
+            host.set_bounds_z(
+                0,
+                0,
+                0,
+                0,
+                ZOrder::After(phantom.hwnd()),
+                swp::NOMOVE | swp::NOSIZE,
+            )?;
+            insert_above(target.hwnd(), host.hwnd())?;
+            assert_eq!(window_above(target.hwnd()), reference.hwnd(), "{mode}");
+        }
+        Ok(())
+    }
+}
